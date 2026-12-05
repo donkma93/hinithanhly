@@ -200,8 +200,8 @@ class TablePrefixIsolationTest extends TestCase
             ['key' => 'cs3', 'name' => 'Cơ sở 3', 'prefix' => 'cs3_'],
         ]);
 
-        // 1. Searching shared phone shows BOTH Branch 1 and Branch 2 aggregate stats (revenue, sold, stock, storage & expiry)
-        //    without revealing individual product names, and gracefully ignores unmigrated Branch 3.
+        // 1. Searching shared phone shows BOTH Branch 1 and Branch 2 current-month unpaid amounts
+        //    (after 20% discount: 220,000 -> 176,000 and 480,000 -> 384,000) without revealing individual product names.
         $response = $this->get(route('home', ['phone' => '0912345678']));
         $response->assertOk();
         $response->assertSee('Tất cả cơ sở');
@@ -213,8 +213,8 @@ class TablePrefixIsolationTest extends TestCase
         $response->assertDontSee('Túi xách CS2');
         $response->assertSee('12 Nguyễn Huệ, CS1');
         $response->assertSee('88 Lê Lợi, CS2');
-        $response->assertSee('220.000 ₫');
-        $response->assertSee('480.000 ₫');
+        $response->assertSee('176.000 ₫');
+        $response->assertSee('384.000 ₫');
         $response->assertSee('10 ngày');
         $response->assertSee('Còn 35 ngày');
 
@@ -222,18 +222,18 @@ class TablePrefixIsolationTest extends TestCase
         $this->get(route('home', ['phone' => '0912345678', 'branch' => 'cs1']))
             ->assertOk()
             ->assertSee('Chị Lan (CS1)')
-            ->assertSee('220.000 ₫')
+            ->assertSee('176.000 ₫')
             ->assertDontSee('Chị Lan (CS2)')
-            ->assertDontSee('480.000 ₫')
+            ->assertDontSee('384.000 ₫')
             ->assertDontSee('Đầm công sở CS1');
 
         // 3. Filtering to CS2 only shows CS2 result
         $this->get(route('home', ['phone' => '0912345678', 'branch' => 'cs2']))
             ->assertOk()
             ->assertSee('Chị Lan (CS2)')
-            ->assertSee('480.000 ₫')
+            ->assertSee('384.000 ₫')
             ->assertDontSee('Chị Lan (CS1)')
-            ->assertDontSee('220.000 ₫')
+            ->assertDontSee('176.000 ₫')
             ->assertDontSee('Túi xách CS2');
 
         // 4. Phone existing ONLY in CS2 is still found when searching from CS1 homepage

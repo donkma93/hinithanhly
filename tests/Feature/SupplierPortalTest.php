@@ -7,7 +7,9 @@ use App\Models\ConsignmentNote;
 use App\Models\Product;
 use App\Models\Sale;
 use App\Models\SaleItem;
+use App\Models\Setting;
 use App\Models\Supplier;
+use App\Models\SupplierPayment;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
@@ -23,7 +25,7 @@ class SupplierPortalTest extends TestCase
         parent::tearDown();
     }
 
-    public function test_supplier_portal_searches_by_phone_and_shows_revenue_expiry_and_storage_days(): void
+    public function test_supplier_portal_only_shows_current_month_unpaid_amount_and_hides_paid_previous_month(): void
     {
         Carbon::setTestNow(Carbon::create(2026, 6, 20, 10, 0, 0, 'Asia/Ho_Chi_Minh'));
 
@@ -50,14 +52,9 @@ class SupplierPortalTest extends TestCase
             'notes' => null,
         ]);
 
-        $consignment = ConsignmentNote::create([
-            'responsible_user_id' => $user->id,
-            'supplier_id' => $supplier->id,
-            'sent_date' => Carbon::create(2026, 6, 5)->toDateString(),
-            'quantity' => 1,
-            'notes' => null,
-        ]);
+        Setting::set('supplier_discount_ncc_it_san_pham', 0);
 
+        // Round 1 (May - previous month): completely sold out & already paid in May -> should NOT appear!
         $mayConsignment = ConsignmentNote::create([
             'responsible_user_id' => $user->id,
             'supplier_id' => $supplier->id,
@@ -66,16 +63,73 @@ class SupplierPortalTest extends TestCase
             'notes' => null,
         ]);
 
-        $secondJuneConsignment = ConsignmentNote::create([
+        $mayProduct = Product::create([
+            'consignment_note_id' => $mayConsignment->id,
+            'supplier_id' => $supplier->id,
+            'category_id' => $category->id,
+            'created_by_id' => $user->id,
+            'name' => 'Váy tháng trước đã trả tiền',
+            'sale_price' => 999000,
+            'quantity' => 0,
+            'image_path' => null,
+            'description' => null,
+        ]);
+
+        $maySale = Sale::create([
+            'user_id' => $user->id,
+            'payment_method' => 'cash',
+            'total_amount' => 999000,
+            'items_count' => 1,
+            'completed_at' => Carbon::create(2026, 5, 15, 14, 0, 0, 'Asia/Ho_Chi_Minh'),
+        ]);
+
+        SaleItem::create([
+            'sale_id' => $maySale->id,
+            'product_id' => $mayProduct->id,
+            'product_public_id' => (string) $mayProduct->public_id,
+            'product_name' => $mayProduct->name,
+            'quantity' => 1,
+            'unit_price' => 999000,
+            'line_total' => 999000,
+        ]);
+
+        SupplierPayment::create([
+            'supplier_id' => $supplier->id,
+            'user_id' => $user->id,
+            'payment_reference' => 'PAY-MAY-2026',
+            'period_from' => '2026-05-01',
+            'period_to' => '2026-05-31',
+            'gross_amount' => 999000,
+            'discount_rate' => 0,
+            'discount_amount' => 0,
+            'payable_amount' => 999000,
+            'bank_name' => 'VCB',
+            'bank_account_name' => 'Nhà cung cấp Portal',
+            'bank_account_number' => '123456789',
+            'qr_url' => 'https://example.com/qr',
+            'payload' => 'May paid',
+            'paid_at' => Carbon::create(2026, 5, 31, 18, 0, 0, 'Asia/Ho_Chi_Minh'),
+        ]);
+
+        // Round 2 (June - current month): active stock + unpaid current-month sales
+        $juneConsignment1 = ConsignmentNote::create([
+            'responsible_user_id' => $user->id,
+            'supplier_id' => $supplier->id,
+            'sent_date' => Carbon::create(2026, 6, 5)->toDateString(),
+            'quantity' => 5,
+            'notes' => null,
+        ]);
+
+        $juneConsignment2 = ConsignmentNote::create([
             'responsible_user_id' => $user->id,
             'supplier_id' => $supplier->id,
             'sent_date' => Carbon::create(2026, 6, 12)->toDateString(),
-            'quantity' => 1,
+            'quantity' => 3,
             'notes' => null,
         ]);
 
         $shirt = Product::create([
-            'consignment_note_id' => $consignment->id,
+            'consignment_note_id' => $juneConsignment1->id,
             'supplier_id' => $supplier->id,
             'category_id' => $category->id,
             'created_by_id' => $user->id,
@@ -86,20 +140,8 @@ class SupplierPortalTest extends TestCase
             'description' => null,
         ]);
 
-        Product::create([
-            'consignment_note_id' => $mayConsignment->id,
-            'supplier_id' => $supplier->id,
-            'category_id' => $category->id,
-            'created_by_id' => $user->id,
-            'name' => 'Váy đã hết chưa bán',
-            'sale_price' => 120000,
-            'quantity' => 0,
-            'image_path' => null,
-            'description' => null,
-        ]);
-
         $pants = Product::create([
-            'consignment_note_id' => $secondJuneConsignment->id,
+            'consignment_note_id' => $juneConsignment2->id,
             'supplier_id' => $supplier->id,
             'category_id' => $category->id,
             'created_by_id' => $user->id,
@@ -110,16 +152,16 @@ class SupplierPortalTest extends TestCase
             'description' => null,
         ]);
 
-        $sale = Sale::create([
+        $juneSale = Sale::create([
             'user_id' => $user->id,
             'payment_method' => 'cash',
             'total_amount' => 610000,
             'items_count' => 2,
-            'completed_at' => Carbon::now(),
+            'completed_at' => Carbon::create(2026, 6, 18, 10, 0, 0, 'Asia/Ho_Chi_Minh'),
         ]);
 
         SaleItem::create([
-            'sale_id' => $sale->id,
+            'sale_id' => $juneSale->id,
             'product_id' => $shirt->id,
             'product_public_id' => (string) $shirt->public_id,
             'product_name' => $shirt->name,
@@ -129,7 +171,7 @@ class SupplierPortalTest extends TestCase
         ]);
 
         SaleItem::create([
-            'sale_id' => $sale->id,
+            'sale_id' => $juneSale->id,
             'product_id' => $pants->id,
             'product_public_id' => (string) $pants->public_id,
             'product_name' => $pants->name,
@@ -138,37 +180,54 @@ class SupplierPortalTest extends TestCase
             'line_total' => 250000,
         ]);
 
-        $response = $this->get(route('home', [
-            'phone' => '0901234567',
-        ]));
+        // 1. Before June is paid: shows June unpaid 610.000 ₫, hides May paid round & 999.000 ₫
+        $response = $this->get(route('home', ['phone' => '0901234567']));
 
         $response->assertOk();
         $response->assertViewIs('welcome');
         $response->assertSee('Nhà cung cấp Portal');
-        $response->assertSee('0901 234 567');
-        $response->assertSee('SĐT: 0901 234 567');
-        $response->assertSee('href="tel:0901234567"', false);
-        $response->assertSee('Gọi ngay');
+        $response->assertSee('Tháng 06/2026');
+        $response->assertSee('Chưa thanh toán');
         $response->assertSee('Lần ký gửi 2');
-        $response->assertSee('Lần ký gửi 1');
-        $response->assertSee('01/05/2026');
         $response->assertSee('05/06/2026 - 12/06/2026');
-        // Aggregate metrics only: sold quantity, stock quantity, revenue, storage, expiry
-        $response->assertSee('SL đã bán');
-        $response->assertSee('SL tồn');
         $response->assertSee('610.000 ₫');
         $response->assertSee('15 ngày');
-        $response->assertSee('50 ngày');
         $response->assertSee('20/07/2026');
         $response->assertSee('Còn 30 ngày');
-        $response->assertSee('15/06/2026');
-        $response->assertSee('Quá hạn 5 ngày');
-        // Must NOT expose specific product names or per-product sales breakdown
+        // Previous month (paid + 0 stock) must NOT be shown
+        $response->assertDontSee('Lần ký gửi 1');
+        $response->assertDontSee('01/05/2026');
+        $response->assertDontSee('999.000 ₫');
+        // Product names must NOT be leaked
         $response->assertDontSee('Áo còn tồn');
         $response->assertDontSee('Quần còn tồn');
-        $response->assertDontSee('Váy đã hết chưa bán');
-        $response->assertDontSee('360.000 ₫');
-        $response->assertDontSee('250.000 ₫');
+        $response->assertDontSee('Váy tháng trước đã trả tiền');
+
+        // 2. Once June is paid -> unpaid drops to 0 ₫ (610.000 ₫ no longer displayed)
+        SupplierPayment::create([
+            'supplier_id' => $supplier->id,
+            'user_id' => $user->id,
+            'payment_reference' => 'PAY-JUN-2026',
+            'period_from' => '2026-06-01',
+            'period_to' => '2026-06-30',
+            'gross_amount' => 610000,
+            'discount_rate' => 0,
+            'discount_amount' => 0,
+            'payable_amount' => 610000,
+            'bank_name' => 'VCB',
+            'bank_account_name' => 'Nhà cung cấp Portal',
+            'bank_account_number' => '123456789',
+            'qr_url' => 'https://example.com/qr-jun',
+            'payload' => 'June paid',
+            'paid_at' => Carbon::create(2026, 6, 19, 15, 0, 0, 'Asia/Ho_Chi_Minh'),
+        ]);
+
+        $afterPaidResponse = $this->get(route('home', ['phone' => '0901234567']));
+        $afterPaidResponse->assertOk();
+        $afterPaidResponse->assertDontSee('610.000 ₫');
+        $afterPaidResponse->assertSee('0 ₫');
+        // Active stock round still shows remaining stock & expiry
+        $afterPaidResponse->assertSee('Lần ký gửi 2');
     }
 
     public function test_supplier_portal_shows_helpful_message_when_phone_is_missing(): void

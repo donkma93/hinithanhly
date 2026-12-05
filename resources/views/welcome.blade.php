@@ -82,14 +82,19 @@
                 <section id="tra-cuu" class="scroll-mt-20 overflow-hidden rounded-2xl border border-slate-200/90 bg-gradient-to-br from-slate-900 via-slate-900 to-slate-800 p-5 text-white shadow-md sm:p-6">
                     <div class="flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
                         <div>
-                            <span class="inline-flex items-center gap-1.5 rounded-full bg-cyan-400/15 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.22em] text-cyan-300 ring-1 ring-cyan-400/25">
-                                Tra cứu ký gửi
-                            </span>
+                            <div class="flex flex-wrap items-center gap-2">
+                                <span class="inline-flex items-center gap-1.5 rounded-full bg-cyan-400/15 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.22em] text-cyan-300 ring-1 ring-cyan-400/25">
+                                    Tra cứu ký gửi
+                                </span>
+                                <span class="inline-flex items-center rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] font-semibold text-slate-200">
+                                    Tháng {{ $currentMonthLabel ?? now()->format('m/Y') }}
+                                </span>
+                            </div>
                             <h1 class="mt-2 text-xl font-extrabold tracking-tight text-white sm:text-2xl">
                                 Tra cứu tồn kho nhà cung cấp
                             </h1>
                             <p class="mt-1 text-xs leading-relaxed text-slate-300 sm:text-sm">
-                                Nhập số điện thoại đã đăng ký để xem doanh số, tồn kho, thời gian lưu kho và hạn ký gửi.
+                                Nhập số điện thoại đã đăng ký để xem số tiền chưa thanh toán trong tháng {{ $currentMonthLabel ?? now()->format('m/Y') }}, số lượng đã bán, tồn kho và hạn ký gửi.
                             </p>
                         </div>
                     </div>
@@ -224,16 +229,21 @@
                                                 @endif
                                             </div>
 
-                                            {{-- Unified Compact 3-Metric KPI Strip --}}
+                                            {{-- Unified Compact 3-Metric KPI Strip (Current Month Unpaid Only) --}}
                                             <div class="grid grid-cols-3 divide-x divide-slate-200/80 overflow-hidden rounded-xl border border-slate-200/80 bg-slate-50/70">
                                                 <div class="bg-emerald-50/70 px-3.5 py-2.5">
-                                                    <p class="text-[10px] font-bold uppercase tracking-wider text-emerald-700">Doanh số</p>
+                                                    <p class="text-[10px] font-bold uppercase tracking-wider text-emerald-700">Chưa thanh toán</p>
                                                     <p class="mt-0.5 text-sm font-extrabold tabular-nums text-emerald-800 sm:text-base">
-                                                        {{ number_format((float) ($branchResult['total_revenue'] ?? 0), 0, ',', '.') }} ₫
+                                                        {{ number_format((float) ($branchResult['total_unpaid_amount'] ?? 0), 0, ',', '.') }} ₫
                                                     </p>
+                                                    @if (($branchResult['discount_rate'] ?? 0) > 0 && ($branchResult['total_revenue'] ?? 0) > 0)
+                                                        <p class="mt-0.5 text-[10px] font-medium text-emerald-700/80">
+                                                            Đã trừ CK {{ rtrim(rtrim(number_format((float) $branchResult['discount_rate'], 2, '.', ''), '0'), '.') }}%
+                                                        </p>
+                                                    @endif
                                                 </div>
                                                 <div class="px-3.5 py-2.5">
-                                                    <p class="text-[10px] font-bold uppercase tracking-wider text-slate-500">SL đã bán</p>
+                                                    <p class="text-[10px] font-bold uppercase tracking-wider text-slate-500">SL đã bán (T{{ $currentMonthLabel ?? now()->format('m/Y') }})</p>
                                                     <p class="mt-0.5 text-sm font-extrabold tabular-nums text-sky-700 sm:text-base">
                                                         {{ number_format((int) ($branchResult['total_sold'] ?? 0)) }} <span class="text-[11px] font-semibold text-slate-400">SP</span>
                                                     </p>
@@ -248,7 +258,7 @@
                                         </div>
                                     </div>
 
-                                    {{-- Aggregate Consignment Rounds Summary Table (Numbers Only — No Product Details) --}}
+                                    {{-- Aggregate Consignment Rounds Summary Table (Current Month Unpaid & Active Stock Only) --}}
                                     <div class="overflow-x-auto">
                                         <table class="min-w-full divide-y divide-slate-100 text-[13px]">
                                             <thead class="bg-slate-50/80 text-left text-[11px] font-bold uppercase tracking-wider text-slate-400">
@@ -256,7 +266,7 @@
                                                     <th class="px-4 py-2.5 sm:px-5">Đợt ký gửi</th>
                                                     <th class="px-3 py-2.5 text-right whitespace-nowrap">SL đã bán</th>
                                                     <th class="px-3 py-2.5 text-right whitespace-nowrap">SL tồn</th>
-                                                    <th class="px-3 py-2.5 text-right whitespace-nowrap">Doanh số</th>
+                                                    <th class="px-3 py-2.5 text-right whitespace-nowrap">Chưa thanh toán</th>
                                                     <th class="px-3 py-2.5 text-right whitespace-nowrap">Lưu kho</th>
                                                     <th class="px-4 py-2.5 text-right whitespace-nowrap sm:px-5">Hết hạn</th>
                                                 </tr>
@@ -279,8 +289,8 @@
                                                         <td class="px-3 py-3 text-right font-bold tabular-nums text-slate-900">
                                                             {{ number_format((int) ($inventorySummary['stock_quantity'] ?? 0)) }}
                                                         </td>
-                                                        <td class="px-3 py-3 text-right font-extrabold tabular-nums whitespace-nowrap {{ ($inventorySummary['total_revenue'] ?? 0) > 0 ? 'text-emerald-700' : 'text-slate-400' }}">
-                                                            {{ number_format((float) ($inventorySummary['total_revenue'] ?? 0), 0, ',', '.') }} ₫
+                                                        <td class="px-3 py-3 text-right font-extrabold tabular-nums whitespace-nowrap {{ ($inventorySummary['unpaid_amount'] ?? 0) > 0 ? 'text-emerald-700' : 'text-slate-400' }}">
+                                                            {{ number_format((float) ($inventorySummary['unpaid_amount'] ?? 0), 0, ',', '.') }} ₫
                                                         </td>
                                                         <td class="px-3 py-3 text-right text-xs font-semibold tabular-nums text-slate-600 whitespace-nowrap">
                                                             {{ $inventorySummary['storage_label'] }}
@@ -303,18 +313,18 @@
                                     </div>
                                 </section>
                             @else
-                                <section class="rounded-2xl border border-amber-200 bg-amber-50/70 p-4 sm:p-5">
+                                <section class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
                                     <div class="flex flex-wrap items-center gap-2">
                                         @if ($isMultiBranch ?? false)
-                                            <span class="inline-flex items-center rounded-md bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-900 ring-1 ring-amber-200">
+                                            <span class="inline-flex items-center rounded-md bg-sky-50 px-2 py-0.5 text-[11px] font-bold text-sky-700 ring-1 ring-sky-200/80">
                                                 {{ $branchResult['branch_name'] }}
                                             </span>
                                         @endif
-                                        <span class="text-[11px] font-bold uppercase tracking-wider text-amber-700">Chưa có hàng ký gửi</span>
+                                        <span class="text-[11px] font-bold uppercase tracking-wider text-emerald-700">Tháng {{ $currentMonthLabel ?? now()->format('m/Y') }}</span>
                                     </div>
-                                    <h2 class="mt-1.5 text-base font-extrabold text-slate-950 sm:text-lg">{{ $branchSupplier->name }} chưa có dữ liệu tồn kho</h2>
+                                    <h2 class="mt-1.5 text-base font-extrabold text-slate-950 sm:text-lg">{{ $branchSupplier->name }} hiện không còn khoản chưa thanh toán</h2>
                                     <p class="mt-1 text-xs leading-relaxed text-slate-600 sm:text-sm">
-                                        Chưa ghi nhận lần ký gửi nào cho số điện thoại này. Vui lòng liên hệ cửa hàng nếu bạn cần kiểm tra thêm.
+                                        Trong tháng {{ $currentMonthLabel ?? now()->format('m/Y') }} hiện chưa có số tiền chưa thanh toán hoặc hàng tồn kho. Các kỳ trước đã thanh toán không hiển thị tại đây.
                                     </p>
                                 </section>
                             @endif

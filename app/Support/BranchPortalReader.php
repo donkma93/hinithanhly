@@ -58,6 +58,7 @@ class BranchPortalReader
 
     /**
      * Search a normalized phone number across all configured branches (read-only).
+     * Only current-month unpaid sales and active stock are returned.
      *
      * @return array<int, array{
      *     branch_key:string,
@@ -66,10 +67,13 @@ class BranchPortalReader
      *     available:bool,
      *     supplier:object|null,
      *     inventory_summaries:Collection<int, array<string, mixed>>,
+     *     discount_rate:float,
+     *     has_paid_current_month:bool,
      *     total_products:int,
      *     total_stock:int,
      *     total_sold:int,
      *     total_revenue:float,
+     *     total_unpaid_amount:float,
      *     store_info:array{address:string,hotline:string,hours:string,map_url:string}
      * }>
      */
@@ -88,10 +92,13 @@ class BranchPortalReader
                     'available' => false,
                     'supplier' => null,
                     'inventory_summaries' => collect(),
+                    'discount_rate' => 0.0,
+                    'has_paid_current_month' => false,
                     'total_products' => 0,
                     'total_stock' => 0,
                     'total_sold' => 0,
                     'total_revenue' => 0.0,
+                    'total_unpaid_amount' => 0.0,
                     'store_info' => $this->defaultStoreInfo(),
                 ];
                 continue;
@@ -99,9 +106,16 @@ class BranchPortalReader
 
             $connection = DB::connection($connectionName);
             $supplier = $this->resolveSupplier($connection, $normalizedPhone);
-            $inventorySummaries = $supplier !== null
+            $summaryResult = $supplier !== null
                 ? $this->buildInventorySummaries($connection, $connectionName, $supplier)
-                : collect();
+                : [
+                    'summaries' => collect(),
+                    'discount_rate' => 0.0,
+                    'has_paid_current_month' => false,
+                ];
+
+            /** @var Collection<int, array<string, mixed>> $inventorySummaries */
+            $inventorySummaries = $summaryResult['summaries'];
 
             $results[] = [
                 'branch_key' => $branch['key'],
@@ -110,10 +124,13 @@ class BranchPortalReader
                 'available' => true,
                 'supplier' => $supplier,
                 'inventory_summaries' => $inventorySummaries,
+                'discount_rate' => $summaryResult['discount_rate'],
+                'has_paid_current_month' => $summaryResult['has_paid_current_month'],
                 'total_products' => (int) $inventorySummaries->sum('product_count'),
                 'total_stock' => (int) $inventorySummaries->sum('stock_quantity'),
                 'total_sold' => (int) $inventorySummaries->sum('sold_quantity'),
                 'total_revenue' => (float) $inventorySummaries->sum('total_revenue'),
+                'total_unpaid_amount' => round((float) $inventorySummaries->sum('unpaid_amount'), 2),
                 'store_info' => $this->readStoreInfo($connectionName),
             ];
         }
@@ -144,13 +161,28 @@ class BranchPortalReader
     }
 
     /**
-     * @return Collection<int, array<string, mixed>>
+     * Build current-month unpaid sales & active inventory summaries per consignment round.
+     * Sales from previous months or already-paid periods are excluded.
+     *
+     * @return array{
+     *     summaries:Collection<int, array<string, mixed>>,
+     *     discount_rate:float,
+     *     has_paid_current_month:bool
+     * }
      */
-    private function buildInventorySummaries(ConnectionInterface $connection, string $connectionName, object $supplier): Collection
+    private function buildInventorySummaries(ConnectionInterface $connection, string $connectionName, object $supplier): array
     {
         $supplierId = (int) $supplier->id;
-        $tracksExpiry = ! in_array((string) ($supplier->type ?? ''), Supplier::NO_CONSIGNMENT_EXPIRY_TYPES, true);
-        $today = Carbon::now()->startOfDay();
+        $supplierType = (string) ($supplier->type ?? '');
+        $tracksExpiry = ! in_array($supplierType, Supplier::NO_CONSIGNMENT_EXPIRY_TYPES, true);
+        $now = Carbon::now();
+        $today = $now->copy()->startOfDay();
+        $monthStart = $now->copy()->startOfMonth()->startOfDay();
+        $monthEnd = $now->copy()->endOfMonth()->endOfDay();
+
+        $discountRate = $this->readSupplierDiscountRate($connectionName, $supplierType);
+        $latestPaidAt = $this->resolveCurrentMonthPaidAt($connection, $connectionName, $supplierId, $monthStart, $monthEnd);
+        $hasPaidCurrentMonth = $latestPaidAt !== null;
 
         $consignments = $connection->table('consignment_notes')
             ->whereNull('deleted_at')
@@ -160,18 +192,20 @@ class BranchPortalReader
             ->get(['id', 'sent_date']);
 
         if ($consignments->isEmpty()) {
-            return collect();
+            return [
+                'summaries' => collect(),
+                'discount_rate' => $discountRate,
+                'has_paid_current_month' => $hasPaidCurrentMonth,
+            ];
         }
 
         $roundByConsignment = [];
-        $sentDateByConsignment = [];
         $rounds = collect();
         $currentRound = 0;
         $previousSentDate = null;
 
         foreach ($consignments as $consignment) {
             $sentDate = Carbon::parse($consignment->sent_date)->startOfDay();
-            $sentDateByConsignment[$consignment->id] = $sentDate;
 
             if ($previousSentDate === null || $previousSentDate->diffInDays($sentDate) > 15) {
                 $currentRound++;
@@ -193,40 +227,54 @@ class BranchPortalReader
             ->whereNull('deleted_at')
             ->where('supplier_id', $supplierId)
             ->whereIn('consignment_note_id', $consignments->pluck('id')->all())
-            ->orderBy('name')
             ->orderBy('id')
-            ->get(['id', 'public_id', 'consignment_note_id', 'name', 'sale_price', 'quantity', 'returned_at']);
+            ->get(['id', 'consignment_note_id', 'quantity', 'returned_at']);
 
+        // Only count unpaid sales in the current calendar month.
+        // Previous months (already settled) and sales already covered by a current-month payment are excluded.
         $salesByProduct = collect();
-        if ($rawProducts->isNotEmpty() && Schema::connection($connectionName)->hasTable('sale_items')) {
-            $salesByProduct = $connection->table('sale_items')
-                ->whereIn('product_id', $rawProducts->pluck('id')->all())
-                ->groupBy('product_id')
-                ->selectRaw('product_id, SUM(quantity) as sold_quantity, SUM(line_total) as total_revenue')
+        if (
+            $rawProducts->isNotEmpty()
+            && Schema::connection($connectionName)->hasTable('sale_items')
+            && Schema::connection($connectionName)->hasTable('sales')
+        ) {
+            $grammar = $connection->getQueryGrammar();
+            $saleCompletedAtCol = $grammar->wrap('sales.completed_at');
+            $saleCreatedAtCol = $grammar->wrap('sales.created_at');
+            $saleItemProductIdCol = $grammar->wrap('sale_items.product_id');
+            $saleItemQtyCol = $grammar->wrap('sale_items.quantity');
+            $saleItemLineTotalCol = $grammar->wrap('sale_items.line_total');
+
+            $salesQuery = $connection->table('sale_items')
+                ->join('sales', 'sale_items.sale_id', '=', 'sales.id')
+                ->whereIn('sale_items.product_id', $rawProducts->pluck('id')->all())
+                ->whereBetween(
+                    DB::raw("COALESCE({$saleCompletedAtCol}, {$saleCreatedAtCol})"),
+                    [$monthStart->toDateTimeString(), $monthEnd->toDateTimeString()]
+                );
+
+            if ($latestPaidAt !== null) {
+                $salesQuery->where(
+                    DB::raw("COALESCE({$saleCompletedAtCol}, {$saleCreatedAtCol})"),
+                    '>',
+                    $latestPaidAt->toDateTimeString()
+                );
+            }
+
+            $salesByProduct = $salesQuery
+                ->groupBy('sale_items.product_id')
+                ->selectRaw("{$saleItemProductIdCol} as product_id, SUM({$saleItemQtyCol}) as sold_quantity, SUM({$saleItemLineTotalCol}) as total_revenue")
                 ->get()
                 ->keyBy('product_id');
         }
 
         $products = $rawProducts
-            ->map(function (object $product) use ($salesByProduct, $sentDateByConsignment, $tracksExpiry, $today): object {
-                $publicId = (string) ($product->public_id ?? '');
-                $product->public_id_display = ltrim($publicId, '0') ?: '0';
-
+            ->map(function (object $product) use ($salesByProduct): object {
                 $salesRow = $salesByProduct->get($product->id);
                 $product->sold_quantity = (int) ($salesRow->sold_quantity ?? 0);
                 $product->revenue = (float) ($salesRow->total_revenue ?? 0);
                 $product->is_returned = $product->returned_at !== null;
                 $product->stock_quantity = $product->is_returned ? 0 : (int) $product->quantity;
-
-                $sentDate = $sentDateByConsignment[$product->consignment_note_id] ?? $today;
-                $storageDays = $today->greaterThanOrEqualTo($sentDate) ? $sentDate->diffInDays($today) : 0;
-                $product->storage_days = $storageDays;
-                $product->storage_label = $storageDays.' ngày';
-
-                $expiry = $this->resolveExpiryMeta($sentDate, $today, $tracksExpiry, $product->is_returned);
-                $product->due_date_label = $expiry['due_date_label'];
-                $product->expiry_label = $expiry['expiry_label'];
-                $product->expiry_tone = $expiry['expiry_tone'];
 
                 return $product;
             })
@@ -245,12 +293,16 @@ class BranchPortalReader
             $rounds->put($roundNumber, $round);
         }
 
-        return $rounds
-            ->map(function (array $round) use ($today, $tracksExpiry): array {
+        $summaries = $rounds
+            ->map(function (array $round) use ($today, $tracksExpiry, $discountRate): array {
                 $firstSentDate = $round['first_sent_date'];
                 $lastSentDate = $round['last_sent_date'];
                 $storageDays = $today->greaterThanOrEqualTo($firstSentDate) ? $firstSentDate->diffInDays($today) : 0;
                 $expiry = $this->resolveExpiryMeta($firstSentDate, $today, $tracksExpiry, false);
+
+                $grossRevenue = (float) $round['products']->sum('revenue');
+                $discountAmount = round($grossRevenue * $discountRate / 100, 2);
+                $unpaidAmount = max(0.0, round($grossRevenue - $discountAmount, 2));
 
                 return [
                     'round' => $round['round'],
@@ -265,11 +317,67 @@ class BranchPortalReader
                     'product_count' => $round['products']->count(),
                     'stock_quantity' => (int) $round['products']->sum('stock_quantity'),
                     'sold_quantity' => (int) $round['products']->sum('sold_quantity'),
-                    'total_revenue' => (float) $round['products']->sum('revenue'),
+                    'total_revenue' => $grossRevenue,
+                    'unpaid_amount' => $unpaidAmount,
                 ];
             })
+            // Hide rounds from previous months that have no remaining stock and no current-month unpaid sales
+            ->filter(fn (array $round): bool => $round['stock_quantity'] > 0 || $round['sold_quantity'] > 0 || $round['unpaid_amount'] > 0)
             ->sortByDesc('round')
             ->values();
+
+        return [
+            'summaries' => $summaries,
+            'discount_rate' => $discountRate,
+            'has_paid_current_month' => $hasPaidCurrentMonth,
+        ];
+    }
+
+    private function resolveCurrentMonthPaidAt(
+        ConnectionInterface $connection,
+        string $connectionName,
+        int $supplierId,
+        Carbon $monthStart,
+        Carbon $monthEnd
+    ): ?Carbon {
+        try {
+            if (! Schema::connection($connectionName)->hasTable('supplier_payments')) {
+                return null;
+            }
+
+            $paidAt = $connection->table('supplier_payments')
+                ->where('supplier_id', $supplierId)
+                ->whereNotNull('paid_at')
+                ->whereDate('period_from', '<=', $monthEnd->toDateString())
+                ->whereDate('period_to', '>=', $monthStart->toDateString())
+                ->max('paid_at');
+
+            return $paidAt !== null ? Carbon::parse($paidAt) : null;
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
+    private function readSupplierDiscountRate(string $connectionName, string $supplierType): float
+    {
+        if ($supplierType === '') {
+            return 0.0;
+        }
+
+        try {
+            if (! Schema::connection($connectionName)->hasTable('settings')) {
+                return 0.0;
+            }
+
+            $value = DB::connection($connectionName)
+                ->table('settings')
+                ->where('key', "supplier_discount_{$supplierType}")
+                ->value('value');
+
+            return max(0.0, min(100.0, (float) ($value ?? 0)));
+        } catch (Throwable) {
+            return 0.0;
+        }
     }
 
     /**

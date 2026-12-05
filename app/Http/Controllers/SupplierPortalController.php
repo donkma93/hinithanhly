@@ -82,6 +82,7 @@ class SupplierPortalController extends Controller
             'supplier' => $firstMatched['supplier'] ?? null,
             'inventorySummaries' => $firstMatched['inventory_summaries'] ?? collect(),
             'phone' => $phone,
+            'currentMonthLabel' => now()->format('m/Y'),
             'searchPerformed' => $searchPerformed,
             'searchError' => $searchPerformed && ! $hasAnyMatch
                 ? 'Không tìm thấy nhà cung cấp phù hợp. Hãy kiểm tra lại số điện thoại đã đăng ký.'
