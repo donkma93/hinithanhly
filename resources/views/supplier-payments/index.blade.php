@@ -9,7 +9,7 @@
     @php
         $supplierOptions = $suppliers->map(fn ($supplier) => [
             'value' => $supplier->id,
-            'label' => '#'.($supplier->public_id_display ?? $supplier->public_id).' - '.$supplier->name,
+            'label' => '#'.($supplier->public_id_display ?? $supplier->public_id).' - '.$supplier->name.($supplier->phone ? ' · '.$supplier->phone : ''),
         ])->all();
         $selectedSupplierId = (string) ($selectedSupplier?->id ?? '');
         $statusOptions = [
@@ -63,7 +63,7 @@
                             :options="$supplierOptions"
                             :selected="$selectedSupplierId"
                             placeholder="Chọn NCC..."
-                            search-placeholder="Tìm theo mã hoặc tên NCC"
+                            search-placeholder="Tìm theo mã, tên hoặc SĐT NCC"
                             empty-text="Không có nhà cung cấp phù hợp"
                         />
                     </div>

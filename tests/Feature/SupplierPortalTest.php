@@ -239,4 +239,79 @@ class SupplierPortalTest extends TestCase
         $response->assertSee('Không tìm thấy nhà cung cấp phù hợp');
         $response->assertSee('số điện thoại đã đăng ký');
     }
+
+    public function test_supplier_portal_finds_unpaid_sales_across_duplicate_phone_suppliers_and_deleted_consignments(): void
+    {
+        Carbon::setTestNow(Carbon::create(2026, 12, 6, 20, 0, 0, 'Asia/Ho_Chi_Minh'));
+
+        $user = User::create([
+            'name' => 'Nhân viên',
+            'email' => 'dup-phone@example.com',
+            'password' => 'password',
+        ]);
+
+        $category = Category::create(['name' => 'Váy', 'is_active' => true]);
+        Setting::set('supplier_discount_ncc_it_san_pham', 30);
+
+        // Older supplier record with the same phone (0 stock, 0 sales in Dec 2026)
+        Supplier::create([
+            'responsible_user_id' => $user->id,
+            'type' => 'ncc_it_san_pham',
+            'name' => 'Nguyễn Thị Thu Uyên (Cũ)',
+            'phone' => "+84 356 954 271\u{00A0}",
+        ]);
+
+        // Newer supplier record (#1406 style) with unpaid sale of 90,000 -> after 30% discount = 63,000 đ
+        $newerSupplier = Supplier::create([
+            'responsible_user_id' => $user->id,
+            'type' => 'ncc_it_san_pham',
+            'name' => 'Nguyễn Thị Thu Uyên',
+            'phone' => '0356954271',
+        ]);
+
+        $consignment = ConsignmentNote::create([
+            'responsible_user_id' => $user->id,
+            'supplier_id' => $newerSupplier->id,
+            'sent_date' => '2026-11-28',
+            'quantity' => 1,
+        ]);
+
+        $product = Product::create([
+            'consignment_note_id' => $consignment->id,
+            'supplier_id' => $newerSupplier->id,
+            'category_id' => $category->id,
+            'created_by_id' => $user->id,
+            'name' => 'Sản phẩm đã bán',
+            'sale_price' => 90000,
+            'quantity' => 0,
+        ]);
+
+        // Even if the consignment note was soft-deleted after selling, the unpaid sale MUST still be found!
+        $consignment->delete();
+
+        $sale = Sale::create([
+            'user_id' => $user->id,
+            'payment_method' => 'transfer',
+            'total_amount' => 90000,
+            'items_count' => 1,
+            'completed_at' => Carbon::create(2026, 12, 3, 15, 0, 0, 'Asia/Ho_Chi_Minh'),
+        ]);
+
+        SaleItem::create([
+            'sale_id' => $sale->id,
+            'product_id' => $product->id,
+            'product_public_id' => (string) $product->public_id,
+            'product_name' => $product->name,
+            'quantity' => 1,
+            'unit_price' => 90000,
+            'line_total' => 90000,
+        ]);
+
+        $response = $this->get(route('home', ['phone' => '0356954271']));
+
+        $response->assertOk();
+        $response->assertSee('Nguyễn Thị Thu Uyên');
+        $response->assertSee('63.000 ₫');
+        $response->assertDontSee('Sản phẩm đã bán');
+    }
 }

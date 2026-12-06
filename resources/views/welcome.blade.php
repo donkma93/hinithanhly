@@ -280,7 +280,7 @@
                                                     @endphp
                                                     <tr class="transition hover:bg-slate-50/70">
                                                         <td class="px-4 py-3 sm:px-5">
-                                                            <p class="font-bold text-slate-900">Lần ký gửi {{ $inventorySummary['round'] }}</p>
+                                                            <p class="font-bold text-slate-900">{{ $inventorySummary['round_label'] ?? ('Lần ký gửi '.$inventorySummary['round']) }}</p>
                                                             <p class="mt-0.5 text-xs text-slate-500">Ngày gửi: {{ $inventorySummary['sent_date_label'] }}</p>
                                                         </td>
                                                         <td class="px-3 py-3 text-right font-bold tabular-nums {{ ($inventorySummary['sold_quantity'] ?? 0) > 0 ? 'text-sky-700' : 'text-slate-400' }}">
