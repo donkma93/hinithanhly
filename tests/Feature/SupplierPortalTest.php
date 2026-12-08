@@ -314,4 +314,70 @@ class SupplierPortalTest extends TestCase
         $response->assertSee('63.000 ₫');
         $response->assertDontSee('Sản phẩm đã bán');
     }
+
+    public function test_supplier_portal_hides_expired_consignment_rounds_even_when_unsold_stock_remains(): void
+    {
+        Carbon::setTestNow(Carbon::create(2026, 12, 8, 21, 0, 0, 'Asia/Ho_Chi_Minh'));
+
+        $user = User::create([
+            'name' => 'Nhân viên',
+            'email' => 'expired-portal@example.com',
+            'password' => 'password',
+        ]);
+
+        $category = Category::create(['name' => 'Áo', 'is_active' => true]);
+
+        $supplier = Supplier::create([
+            'responsible_user_id' => $user->id,
+            'type' => 'ncc_it_san_pham',
+            'name' => 'NCC Có Đợt Hết Hạn',
+            'phone' => '0933444555',
+        ]);
+
+        // Round 1: sent 60 days ago (EXPIRED) with 3 unsold items remaining -> MUST be hidden!
+        $expiredConsignment = ConsignmentNote::create([
+            'responsible_user_id' => $user->id,
+            'supplier_id' => $supplier->id,
+            'sent_date' => Carbon::now()->subDays(60)->toDateString(),
+            'quantity' => 3,
+        ]);
+
+        Product::create([
+            'consignment_note_id' => $expiredConsignment->id,
+            'supplier_id' => $supplier->id,
+            'category_id' => $category->id,
+            'created_by_id' => $user->id,
+            'name' => 'Áo quá hạn chưa trả',
+            'sale_price' => 150000,
+            'quantity' => 3,
+        ]);
+
+        // Round 2: sent 10 days ago (ACTIVE, 35 days remaining) with 2 items -> MUST be shown!
+        $activeConsignment = ConsignmentNote::create([
+            'responsible_user_id' => $user->id,
+            'supplier_id' => $supplier->id,
+            'sent_date' => Carbon::now()->subDays(10)->toDateString(),
+            'quantity' => 2,
+        ]);
+
+        Product::create([
+            'consignment_note_id' => $activeConsignment->id,
+            'supplier_id' => $supplier->id,
+            'category_id' => $category->id,
+            'created_by_id' => $user->id,
+            'name' => 'Áo còn hạn',
+            'sale_price' => 200000,
+            'quantity' => 2,
+        ]);
+
+        $response = $this->get(route('home', ['phone' => '0933444555']));
+
+        $response->assertOk();
+        $response->assertSee('NCC Có Đợt Hết Hạn');
+        $response->assertSee('Lần ký gửi 2');
+        $response->assertSee('Còn 35 ngày');
+        // Expired Round 1 must NOT appear on public lookup page
+        $response->assertDontSee('Lần ký gửi 1');
+        $response->assertDontSee('Quá hạn');
+    }
 }

@@ -135,6 +135,16 @@ class ConsignmentExpiryWorkflowTest extends TestCase
             ->assertSee($returnedProduct->name)
             ->assertDontSee($soonProduct->name)
             ->assertDontSee('Trả hàng');
+
+        // Returning from Hạn ký gửi page MUST stay on the exact same Hạn ký gửi URL & filters
+        $expiryFilteredUrl = route('products.expiry', ['status' => 'expired', 'page' => 1]);
+        $this->from($expiryFilteredUrl)
+            ->post(route('products.return', $expiredProduct), [
+                'redirect_to' => $expiryFilteredUrl,
+            ])
+            ->assertRedirect('/products/han-ky-gui?status=expired&page=1');
+
+        $this->assertNotNull($expiredProduct->fresh()->returned_at);
     }
 
     public function test_gift_wholesale_and_buyout_products_have_no_consignment_expiry(): void

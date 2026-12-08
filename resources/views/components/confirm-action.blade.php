@@ -8,6 +8,7 @@
     'method' => 'DELETE',
     'triggerText' => 'Xóa',
     'triggerClass' => 'text-red-600 hover:underline',
+    'redirectTo' => null,
 ])
 
 <button type="button" class="{{ $triggerClass }}" x-on:click.prevent="$dispatch('open-modal', '{{ $name }}')">
@@ -20,6 +21,10 @@
 
         @if (strtoupper($method) !== 'POST')
             @method($method)
+        @endif
+
+        @if (filled($redirectTo))
+            <input type="hidden" name="redirect_to" value="{{ $redirectTo }}">
         @endif
 
         <div class="flex items-start gap-4">

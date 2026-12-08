@@ -224,6 +224,7 @@
                                                 <x-confirm-action
                                                     :name="'return-expiry-product-'.$product->public_id"
                                                     :action="route('products.return', $product)"
+                                                    :redirect-to="request()->fullUrl()"
                                                     title="Trả sản phẩm cho người gửi"
                                                     :message="'Sản phẩm #'.$product->public_id_display.' - '.$product->name.' sẽ được đánh dấu đã trả cho người gửi và không thể bán trên hệ thống nữa.'"
                                                     confirm-text="Đánh dấu đã trả"

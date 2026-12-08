@@ -499,8 +499,10 @@ class ProductController extends Controller
 
     public function returnToSupplier(Request $request, Product $product): RedirectResponse
     {
+        $redirectTarget = $this->resolveReturnRedirectUrl($request);
+
         if ($product->isReturned()) {
-            return redirect()->route('products.index')->with('status', 'Sản phẩm này đã được trả cho người gửi rồi.');
+            return redirect()->to($redirectTarget)->with('status', 'Sản phẩm này đã được trả cho người gửi rồi.');
         }
 
         $product->forceFill([
@@ -527,7 +529,37 @@ class ProductController extends Controller
             ],
         ]);
 
-        return redirect()->route('products.index')->with('status', 'Đã đánh dấu sản phẩm đã trả cho người gửi. Sản phẩm này sẽ không bán được nữa.');
+        return redirect()->to($redirectTarget)->with('status', 'Đã đánh dấu sản phẩm đã trả cho người gửi. Sản phẩm này sẽ không bán được nữa.');
+    }
+
+    private function resolveReturnRedirectUrl(Request $request): string
+    {
+        $candidates = array_filter([
+            trim((string) $request->input('redirect_to', '')),
+            trim((string) $request->headers->get('referer', '')),
+        ], fn (string $url): bool => $url !== '');
+
+        $appHost = $request->getHost();
+
+        foreach ($candidates as $url) {
+            if (str_starts_with($url, '/') && ! str_starts_with($url, '//')) {
+                return $url;
+            }
+
+            $parsed = parse_url($url);
+            if (
+                is_array($parsed)
+                && isset($parsed['host'])
+                && strcasecmp($parsed['host'], $appHost) === 0
+            ) {
+                $path = $parsed['path'] ?? '/';
+                $query = isset($parsed['query']) && $parsed['query'] !== '' ? '?'.$parsed['query'] : '';
+
+                return $path.$query;
+            }
+        }
+
+        return route('products.index');
     }
 
     public function destroy(Product $product): RedirectResponse

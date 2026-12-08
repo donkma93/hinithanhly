@@ -59,7 +59,7 @@ class BranchPortalReader
     /**
      * Search a normalized phone number across all configured branches (read-only).
      * Matches ALL supplier records sharing that phone number and returns only
-     * current-month unpaid amounts and active stock — matching SupplierPaymentController.
+     * current-month unpaid amounts and non-expired active stock.
      *
      * @return array<int, array{
      *     branch_key:string,
@@ -208,7 +208,7 @@ class BranchPortalReader
     }
 
     /**
-     * Aggregate current-month unpaid sales & active stock across all matched supplier records.
+     * Aggregate current-month unpaid sales & non-expired active stock across all matched supplier records.
      *
      * @param  Collection<int, object>  $suppliers
      * @return array{
@@ -267,8 +267,9 @@ class BranchPortalReader
     }
 
     /**
-     * Build current-month unpaid sales & active inventory summaries per consignment round
-     * for a single supplier record — matching SupplierPaymentController's exact sales & payment logic.
+     * Build current-month unpaid sales & active (non-expired) inventory summaries per consignment round
+     * for a single supplier record — matching SupplierPaymentController's exact sales & payment logic
+     * while hiding expired consignment rounds that have no current-month unpaid sales.
      *
      * @return array{
      *     summaries:Collection<int, array<string, mixed>>,
@@ -304,12 +305,16 @@ class BranchPortalReader
             ->get(['id', 'sent_date']);
 
         $roundByConsignment = [];
+        $sentDateByConsignment = [];
         $rounds = collect();
         $currentRound = 0;
         $previousSentDate = null;
 
         foreach ($consignments as $consignment) {
             $sentDate = Carbon::parse($consignment->sent_date)->startOfDay();
+            $sentDateByConsignment[$consignment->id] = $sentDate;
+            $isConsignmentExpired = $tracksExpiry
+                && $today->greaterThan($sentDate->copy()->addDays(Product::CONSIGNMENT_TERM_DAYS));
 
             if ($previousSentDate === null || $previousSentDate->diffInDays($sentDate) > 15) {
                 $currentRound++;
@@ -320,15 +325,19 @@ class BranchPortalReader
                 'round' => $currentRound,
                 'first_sent_date' => $sentDate,
                 'last_sent_date' => $sentDate,
+                'first_active_sent_date' => null,
                 'products' => collect(),
             ]);
             $round['last_sent_date'] = $sentDate;
+            if (! $isConsignmentExpired && $round['first_active_sent_date'] === null) {
+                $round['first_active_sent_date'] = $sentDate;
+            }
             $rounds->put($currentRound, $round);
             $previousSentDate = $sentDate;
         }
 
         // Fetch current-month unpaid sales directly via products.supplier_id (including soft-deleted products)
-        // so totals ALWAYS match SupplierPaymentController::index() / buildSummary().
+        // so unpaid totals ALWAYS match SupplierPaymentController::index() / buildSummary().
         $salesByProduct = collect();
         if (
             Schema::connection($connectionName)->hasTable('sale_items')
@@ -385,11 +394,20 @@ class BranchPortalReader
             ->get(['id', 'consignment_note_id', 'quantity', 'returned_at', 'deleted_at']);
 
         $products = $rawProducts
-            ->map(function (object $product) use ($salesByProduct): object {
+            ->map(function (object $product) use ($salesByProduct, $sentDateByConsignment, $tracksExpiry, $today): object {
                 $salesRow = $salesByProduct->get($product->id);
                 $product->sold_quantity = (int) ($salesRow->sold_quantity ?? 0);
                 $product->revenue = (float) ($salesRow->total_revenue ?? 0);
-                $isActiveStock = $product->deleted_at === null && $product->returned_at === null;
+
+                $sentDate = $sentDateByConsignment[$product->consignment_note_id] ?? null;
+                $isConsignmentExpired = $tracksExpiry
+                    && $sentDate !== null
+                    && $today->greaterThan($sentDate->copy()->addDays(Product::CONSIGNMENT_TERM_DAYS));
+
+                // Expired consignment stock can no longer be sold and must not appear as active stock on the portal
+                $isActiveStock = $product->deleted_at === null
+                    && $product->returned_at === null
+                    && ! $isConsignmentExpired;
                 $product->stock_quantity = $isActiveStock ? max(0, (int) $product->quantity) : 0;
 
                 return $product;
@@ -415,12 +433,14 @@ class BranchPortalReader
             ->map(function (array $round) use ($today, $tracksExpiry, $discountRate): array {
                 $firstSentDate = $round['first_sent_date'];
                 $lastSentDate = $round['last_sent_date'];
-                $storageDays = $today->greaterThanOrEqualTo($firstSentDate) ? $firstSentDate->diffInDays($today) : 0;
-                $expiry = $this->resolveExpiryMeta($firstSentDate, $today, $tracksExpiry, false);
+                $referenceSentDate = $round['first_active_sent_date'] ?? $firstSentDate;
+                $storageDays = $today->greaterThanOrEqualTo($referenceSentDate) ? $referenceSentDate->diffInDays($today) : 0;
+                $expiry = $this->resolveExpiryMeta($referenceSentDate, $today, $tracksExpiry, false);
 
                 $grossRevenue = (float) $round['products']->sum('revenue');
                 $discountAmount = round($grossRevenue * $discountRate / 100, 2);
                 $unpaidAmount = max(0.0, round($grossRevenue - $discountAmount, 2));
+                $isExpiredRound = $tracksExpiry && $round['first_active_sent_date'] === null;
 
                 return [
                     'round' => $round['round'],
@@ -434,6 +454,7 @@ class BranchPortalReader
                     'due_date_label' => $expiry['due_date_label'],
                     'expiry_label' => $expiry['expiry_label'],
                     'expiry_tone' => $expiry['expiry_tone'],
+                    'is_expired' => $isExpiredRound,
                     'product_count' => $round['products']->count(),
                     'stock_quantity' => (int) $round['products']->sum('stock_quantity'),
                     'sold_quantity' => (int) $round['products']->sum('sold_quantity'),
@@ -441,7 +462,8 @@ class BranchPortalReader
                     'unpaid_amount' => $unpaidAmount,
                 ];
             })
-            ->filter(fn (array $round): bool => $round['stock_quantity'] > 0 || $round['sold_quantity'] > 0 || $round['unpaid_amount'] > 0)
+            // Hide expired consignment rounds completely unless they still carry current-month unpaid money
+            ->filter(fn (array $round): bool => (! $round['is_expired'] && $round['stock_quantity'] > 0) || $round['sold_quantity'] > 0 || $round['unpaid_amount'] > 0)
             ->values();
 
         if ($orphanProducts->isNotEmpty()) {
@@ -459,6 +481,7 @@ class BranchPortalReader
                 'due_date_label' => null,
                 'expiry_label' => $tracksExpiry ? '---' : 'Không có hạn',
                 'expiry_tone' => 'gray',
+                'is_expired' => false,
                 'product_count' => $orphanProducts->count(),
                 'stock_quantity' => (int) $orphanProducts->sum('stock_quantity'),
                 'sold_quantity' => (int) $orphanProducts->sum('sold_quantity'),
