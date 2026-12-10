@@ -184,8 +184,9 @@ Route::middleware(['auth'])->group(function () {
         ->middleware('role:admin|super-admin')
         ->name('trash.empty-all');
 
-    // Sales checkout endpoint (requires auth)
+    // Sales checkout & invoice printing endpoints (requires auth)
     Route::post('/ban-hang/create-payment', [SalesController::class, 'createPayment'])->name('sales.createPayment');
+    Route::post('/ban-hang/in-hoa-don', [SalesController::class, 'printInvoice'])->name('sales.printInvoice');
     Route::post('/ban-hang/checkout', [SalesController::class, 'checkout'])->name('sales.checkout');
 
     // Settings (payment)

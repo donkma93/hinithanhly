@@ -7,6 +7,7 @@ use App\Models\ConsignmentNote;
 use App\Models\Product;
 use App\Models\Sale;
 use App\Models\SaleItem;
+use App\Models\Setting;
 use App\Models\Supplier;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -502,5 +503,157 @@ class SalesScreenTest extends TestCase
         } finally {
             \Illuminate\Support\Carbon::setTestNow();
         }
+    }
+
+    public function test_sales_print_invoice_renders_items_total_and_exact_vietqr_without_deducting_stock_and_reuses_reference_on_checkout(): void
+    {
+        $user = User::create([
+            'name' => 'Thu ngân In Bill',
+            'email' => 'print-invoice@example.com',
+            'password' => 'password',
+        ]);
+        $this->actingAs($user);
+
+        $category = Category::create(['name' => 'Váy đầm', 'is_active' => true]);
+        $supplier = Supplier::create([
+            'responsible_user_id' => $user->id,
+            'type' => 'cho_tang',
+            'name' => 'NCC In Hóa Đơn',
+        ]);
+        $consignment = ConsignmentNote::create([
+            'responsible_user_id' => $user->id,
+            'supplier_id' => $supplier->id,
+            'sent_date' => now()->toDateString(),
+            'quantity' => 5,
+        ]);
+        $product = Product::create([
+            'consignment_note_id' => $consignment->id,
+            'supplier_id' => $supplier->id,
+            'category_id' => $category->id,
+            'created_by_id' => $user->id,
+            'name' => 'Đầm hoa nhí',
+            'sale_price' => 175000,
+            'quantity' => 5,
+        ]);
+
+        Setting::set('bank_name', 'vietcombank');
+        Setting::set('bank_account', '0123456789');
+        Setting::set('bank_account_name', 'NGUYEN VAN A');
+        Setting::set('store_address', '99 Trần Hưng Đạo, Hà Nội');
+        Setting::set('store_hotline', '0912 000 999');
+
+        // Sales screen shows the print invoice button
+        $this->get(route('sales.index'))
+            ->assertOk()
+            ->assertSee('In hóa đơn (kèm QR)');
+
+        // Print invoice for 2 units (= 350,000 đ) before checkout
+        $printResponse = $this->postJson(route('sales.printInvoice'), [
+            'items' => [
+                ['id' => $product->id, 'quantity' => 2],
+            ],
+        ]);
+
+        $printResponse->assertOk()
+            ->assertJsonPath('total', 350000)
+            ->assertJsonPath('total_quantity', 2)
+            ->assertJsonCount(1, 'payments');
+
+        $html = (string) $printResponse->json('html');
+        $token = (string) $printResponse->json('payment_token');
+        $reference = (string) $printResponse->json('payments.0.payment_reference');
+        $content = (string) $printResponse->json('payments.0.payment_content');
+
+        $this->assertNotEmpty($token);
+        $this->assertNotEmpty($reference);
+        $this->assertStringContainsString('Đầm hoa nhí', $html);
+        $this->assertStringContainsString('350.000', $html);
+        $this->assertStringContainsString('vietcombank-0123456789-compact2.png?amount=350000', $html);
+        $this->assertStringContainsString('NGUYEN VAN A', $html);
+        $this->assertStringContainsString($content, $html);
+        $this->assertStringContainsString('99 Trần Hưng Đạo, Hà Nội', $html);
+        $this->assertStringContainsString('Thu ngân In Bill', $html);
+
+        // Stock must NOT be deducted yet by printing the invoice
+        $this->assertSame(5, $product->fresh()->quantity);
+
+        // Re-printing with the same payment_token reuses the exact same reference & transfer content
+        $reprintResponse = $this->postJson(route('sales.printInvoice'), [
+            'items' => [
+                ['id' => $product->id, 'quantity' => 2],
+            ],
+            'payment_token' => $token,
+        ]);
+
+        $reprintResponse->assertOk()
+            ->assertJsonPath('payment_token', $token)
+            ->assertJsonPath('payments.0.payment_reference', $reference)
+            ->assertJsonPath('payments.0.payment_content', $content);
+
+        // Completing checkout with the printed payment_token saves the exact printed reference & deducts stock
+        $this->postJson(route('sales.checkout'), [
+            'items' => [
+                ['id' => $product->id, 'quantity' => 2],
+            ],
+            'payment_method' => 'transfer',
+            'payment_token' => $token,
+        ])->assertOk();
+
+        $this->assertSame(3, $product->fresh()->quantity);
+        $sale = Sale::query()->latest('id')->firstOrFail();
+        $this->assertSame($reference, $sale->payment_reference);
+        $this->assertSame(350000.0, (float) $sale->total_amount);
+    }
+
+    public function test_sales_print_invoice_returns_422_when_bank_is_not_configured_or_stock_is_insufficient(): void
+    {
+        $user = User::create([
+            'name' => 'Thu ngân Check Lỗi',
+            'email' => 'print-error@example.com',
+            'password' => 'password',
+        ]);
+        $this->actingAs($user);
+
+        $category = Category::create(['name' => 'Áo sơ mi', 'is_active' => true]);
+        $supplier = Supplier::create([
+            'responsible_user_id' => $user->id,
+            'type' => 'cho_tang',
+            'name' => 'NCC Check Lỗi',
+        ]);
+        $consignment = ConsignmentNote::create([
+            'responsible_user_id' => $user->id,
+            'supplier_id' => $supplier->id,
+            'sent_date' => now()->toDateString(),
+            'quantity' => 1,
+        ]);
+        $product = Product::create([
+            'consignment_note_id' => $consignment->id,
+            'supplier_id' => $supplier->id,
+            'category_id' => $category->id,
+            'created_by_id' => $user->id,
+            'name' => 'Áo sơ mi trắng',
+            'sale_price' => 120000,
+            'quantity' => 1,
+        ]);
+
+        // Missing bank config -> 422
+        $this->postJson(route('sales.printInvoice'), [
+            'items' => [
+                ['id' => $product->id, 'quantity' => 1],
+            ],
+        ])->assertStatus(422)
+            ->assertJsonPath('missing_bank_branch', 'cs1');
+
+        // Configure bank, then test quantity exceeding stock -> 422
+        Setting::set('bank_name', 'mb');
+        Setting::set('bank_account', '9999888877');
+        Setting::set('bank_account_name', 'CHU SHOP');
+
+        $this->postJson(route('sales.printInvoice'), [
+            'items' => [
+                ['id' => $product->id, 'quantity' => 2],
+            ],
+        ])->assertStatus(422)
+            ->assertJsonPath('message', 'Sản phẩm Áo sơ mi trắng không đủ tồn kho.');
     }
 }

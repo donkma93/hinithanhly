@@ -13,6 +13,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\View\View;
@@ -387,14 +388,110 @@ class SalesController extends Controller
             return $normalizedItems;
         }
 
-        $items = $normalizedItems;
+        $bundle = $this->buildPaymentBundle($normalizedItems);
+        if ($bundle instanceof JsonResponse) {
+            return $bundle;
+        }
+
+        $firstPayment = $bundle['payments'][0];
+
+        return response()->json([
+            'qr_url' => $firstPayment['qr_url'],
+            'payload' => $firstPayment['payload'],
+            'bank_name' => $firstPayment['bank_name'],
+            'account_number' => $firstPayment['account_number'],
+            'account_name' => $firstPayment['account_name'],
+            'payment_content' => $firstPayment['payment_content'],
+            'payment_reference' => $firstPayment['payment_reference'],
+            'payment_token' => $bundle['token'],
+            'total' => (float) $bundle['grand_total'],
+            'payments' => $bundle['payments'],
+        ]);
+    }
+
+    /**
+     * Render a printable invoice containing itemized quantities, total amount, and VietQR
+     * transfer code(s) matching the finalized cart before completing checkout.
+     */
+    public function printInvoice(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'items' => ['required', 'array', 'min:1'],
+            'items.*.id' => ['required', 'integer'],
+            'items.*.quantity' => ['required', 'integer', 'min:1'],
+            'items.*.branch_key' => ['nullable', 'string', 'max:50'],
+            'payment_token' => ['nullable', 'string', 'max:100'],
+        ]);
+
+        $normalizedItems = $this->normalizeCheckoutItems($data['items']);
+        if ($normalizedItems instanceof JsonResponse) {
+            return $normalizedItems;
+        }
+
+        $bundle = $this->buildPaymentBundle($normalizedItems, $data['payment_token'] ?? null);
+        if ($bundle instanceof JsonResponse) {
+            return $bundle;
+        }
+
+        $printedAt = now();
+        $isMultiBranch = count($this->branchManager->availableBranches(['products', 'sales', 'sale_items'])) > 1;
+        $firstBranchInvoice = $bundle['branch_invoices'][0];
+
+        $html = view('sales-invoice-print', [
+            'storeName' => config('app.name', 'COHANKYGUI'),
+            'storeInfo' => $firstBranchInvoice['store_info'],
+            'printedAt' => $printedAt->format('d/m/Y H:i'),
+            'cashierName' => auth()->user()?->name,
+            'isMultiBranch' => $isMultiBranch,
+            'hasMultipleBranchesInCart' => count($bundle['branch_invoices']) > 1,
+            'branchInvoices' => $bundle['branch_invoices'],
+            'payments' => $bundle['payments'],
+            'totalQuantity' => $bundle['total_quantity'],
+            'grandTotal' => $bundle['grand_total'],
+        ])->render();
+
+        return response()->json([
+            'html' => $html,
+            'payment_token' => $bundle['token'],
+            'total' => (float) $bundle['grand_total'],
+            'total_quantity' => (int) $bundle['total_quantity'],
+            'printed_at' => $printedAt->format('d/m/Y H:i'),
+            'payments' => $bundle['payments'],
+        ]);
+    }
+
+    /**
+     * Validate cart items, compute totals & VietQR payloads per branch, and cache the payment token.
+     *
+     * @param  array<int, array{branch_key:string,id:int,quantity:int}>  $items
+     * @return array{
+     *     token:string,
+     *     grand_total:float,
+     *     total_quantity:int,
+     *     payments:array<int, array<string, mixed>>,
+     *     branch_invoices:array<int, array<string, mixed>>
+     * }|JsonResponse
+     */
+    private function buildPaymentBundle(array $items, ?string $existingToken = null): array|JsonResponse
+    {
         $groupedByBranch = $this->groupItemsByBranch($items);
         $availableMap = collect($this->branchManager->availableBranches(['products', 'sales', 'sale_items']))
             ->keyBy('key');
 
+        $reusableCached = null;
+        if (is_string($existingToken) && $existingToken !== '') {
+            $cached = Cache::get("sales.payment.{$existingToken}");
+            if (is_array($cached) && ($cached['items'] ?? null) === $items) {
+                $reusableCached = $cached;
+            }
+        }
+
         $payments = [];
+        $branchInvoices = [];
         $branchReferences = [];
+        $branchContents = [];
         $grandTotal = 0.0;
+        $totalQuantity = 0;
 
         foreach ($groupedByBranch as $branchKey => $branchItems) {
             if (! $availableMap->has($branchKey)) {
@@ -408,6 +505,7 @@ class SalesController extends Controller
 
             $branchTotal = 0.0;
             $branchUnits = 0;
+            $lineItems = [];
 
             foreach ($branchItems as $item) {
                 $product = Product::on($connName)->sellable()->find($item['id']);
@@ -425,8 +523,20 @@ class SalesController extends Controller
                     ], 422);
                 }
 
-                $branchTotal += (float) $product->sale_price * $qty;
+                $unitPrice = (float) $product->sale_price;
+                $lineTotal = $unitPrice * $qty;
+                $branchTotal += $lineTotal;
                 $branchUnits += $qty;
+
+                $lineItems[] = [
+                    'id' => $product->id,
+                    'public_id' => $product->public_id,
+                    'public_id_display' => $product->public_id_display,
+                    'name' => $product->name,
+                    'quantity' => $qty,
+                    'unit_price' => $unitPrice,
+                    'line_total' => $lineTotal,
+                ];
             }
 
             if ($branchTotal <= 0) {
@@ -445,10 +555,24 @@ class SalesController extends Controller
                 ], 422);
             }
 
-            $shortCode = date('ymd').strtoupper(Str::random(5));
-            $branchTag = strtoupper(preg_replace('/[^a-zA-Z0-9]/', '', $branch['key']) ?: 'CS');
-            $paymentReference = "{$branchTag}-{$shortCode}";
-            $paymentContent = "COHANKYGUI {$branchTag} {$shortCode}";
+            $cachedRef = is_array($reusableCached['branch_references'] ?? null)
+                ? ($reusableCached['branch_references'][$branchKey] ?? null)
+                : null;
+            $cachedContent = is_array($reusableCached['branch_contents'] ?? null)
+                ? ($reusableCached['branch_contents'][$branchKey] ?? null)
+                : null;
+
+            if (is_string($cachedRef) && $cachedRef !== '') {
+                $paymentReference = $cachedRef;
+                $paymentContent = (is_string($cachedContent) && $cachedContent !== '')
+                    ? $cachedContent
+                    : 'COHANKYGUI '.str_replace('-', ' ', $paymentReference);
+            } else {
+                $shortCode = date('ymd').strtoupper(Str::random(5));
+                $branchTag = strtoupper(preg_replace('/[^a-zA-Z0-9]/', '', $branch['key']) ?: 'CS');
+                $paymentReference = "{$branchTag}-{$shortCode}";
+                $paymentContent = "COHANKYGUI {$branchTag} {$shortCode}";
+            }
 
             $qrUrl = sprintf(
                 'https://img.vietqr.io/image/%s-%s-compact2.png?amount=%s&addInfo=%s&accountName=%s',
@@ -462,9 +586,11 @@ class SalesController extends Controller
             $payload = "Cơ sở: {$branch['name']}\nNgân hàng: {$bank['bank_name']}\nSố tài khoản: {$bank['account_number']}\nChủ tài khoản: {$bank['account_name']}\nSố tiền: ".number_format($branchTotal, 0, ',', '.')." ₫\nNội dung: {$paymentContent}";
 
             $branchReferences[$branchKey] = $paymentReference;
+            $branchContents[$branchKey] = $paymentContent;
             $grandTotal += $branchTotal;
+            $totalQuantity += $branchUnits;
 
-            $payments[] = [
+            $paymentEntry = [
                 'branch_key' => $branch['key'],
                 'branch_name' => $branch['name'],
                 'bank_code' => $bank['bank_code'],
@@ -479,9 +605,20 @@ class SalesController extends Controller
                 'qr_url' => $qrUrl,
                 'payload' => $payload,
             ];
+
+            $payments[] = $paymentEntry;
+            $branchInvoices[] = [
+                'branch_key' => $branch['key'],
+                'branch_name' => $branch['name'],
+                'items' => $lineItems,
+                'items_count' => $branchUnits,
+                'subtotal' => (float) $branchTotal,
+                'payment' => $paymentEntry,
+                'store_info' => $this->readBranchStoreInfo($connName),
+            ];
         }
 
-        $token = Str::random(24);
+        $token = $reusableCached !== null ? $existingToken : Str::random(24);
         $firstPayment = $payments[0];
 
         Cache::put("sales.payment.{$token}", [
@@ -489,20 +626,40 @@ class SalesController extends Controller
             'total' => $grandTotal,
             'reference' => $firstPayment['payment_reference'],
             'branch_references' => $branchReferences,
+            'branch_contents' => $branchContents,
         ], now()->addMinutes(30));
 
-        return response()->json([
-            'qr_url' => $firstPayment['qr_url'],
-            'payload' => $firstPayment['payload'],
-            'bank_name' => $firstPayment['bank_name'],
-            'account_number' => $firstPayment['account_number'],
-            'account_name' => $firstPayment['account_name'],
-            'payment_content' => $firstPayment['payment_content'],
-            'payment_reference' => $firstPayment['payment_reference'],
-            'payment_token' => $token,
-            'total' => (float) $grandTotal,
+        return [
+            'token' => $token,
+            'grand_total' => $grandTotal,
+            'total_quantity' => $totalQuantity,
             'payments' => $payments,
-        ]);
+            'branch_invoices' => $branchInvoices,
+        ];
+    }
+
+    /**
+     * @return array{address:string,hotline:string}
+     */
+    private function readBranchStoreInfo(string $connectionName): array
+    {
+        try {
+            if (! Schema::connection($connectionName)->hasTable('settings')) {
+                return ['address' => '', 'hotline' => ''];
+            }
+
+            $rows = DB::connection($connectionName)
+                ->table('settings')
+                ->whereIn('key', ['store_address', 'store_hotline'])
+                ->pluck('value', 'key');
+
+            return [
+                'address' => trim((string) ($rows->get('store_address') ?? '')),
+                'hotline' => trim((string) ($rows->get('store_hotline') ?? '')),
+            ];
+        } catch (\Throwable) {
+            return ['address' => '', 'hotline' => ''];
+        }
     }
 
     /**

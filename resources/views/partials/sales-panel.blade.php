@@ -151,9 +151,18 @@
                     <div id="transfer-qr-cards" class="space-y-3"></div>
                 </div>
 
-                <button id="checkout-button" type="button" class="mt-4 w-full rounded-xl bg-emerald-500 px-4 py-3 font-semibold text-white transition hover:bg-emerald-600 disabled:cursor-not-allowed disabled:opacity-60">
-                    Hoàn tất bán hàng
-                </button>
+                <div class="mt-4 space-y-2.5">
+                    <button id="print-invoice-button" type="button" class="flex w-full items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-3 font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60">
+                        <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke-width="1.8" stroke="currentColor" aria-hidden="true">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M6.72 13.829c-.24.03-.48.062-.72.096m.72-.096a42.415 42.415 0 0 1 10.56 0m-10.56 0L6.34 18m10.94-4.171c.24.03.48.062.72.096m-.72-.096L17.66 18m0 0 .229 2.523a1.125 1.125 0 0 1-1.12 1.227H7.231c-.662 0-1.18-.568-1.12-1.227L6.34 18m11.318 0h1.091A2.25 2.25 0 0 0 21 15.75V9.456c0-1.081-.768-2.015-1.837-2.175a48.055 48.055 0 0 0-1.913-.247M6.34 18H5.25A2.25 2.25 0 0 1 3 15.75V9.456c0-1.081.768-2.015 1.837-2.175a48.041 48.041 0 0 1 1.913-.247m10.5 0a48.536 48.536 0 0 0-10.5 0m10.5 0V3.375c0-.621-.504-1.125-1.125-1.125h-8.25c-.621 0-1.125.504-1.125 1.125v3.659M18 10.5h.008v.008H18V10.5Zm-3 0h.008v.008H15V10.5Z" />
+                        </svg>
+                        <span id="print-invoice-button-label">In hóa đơn (kèm QR)</span>
+                    </button>
+
+                    <button id="checkout-button" type="button" class="w-full rounded-xl bg-emerald-500 px-4 py-3 font-semibold text-white transition hover:bg-emerald-600 disabled:cursor-not-allowed disabled:opacity-60">
+                        Hoàn tất bán hàng
+                    </button>
+                </div>
             </div>
         </aside>
     </main>
@@ -178,11 +187,14 @@
     </div>
 </div>
 
+<iframe id="invoice-print-frame" title="In hóa đơn" style="position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden;"></iframe>
+
 <script>
     document.addEventListener('DOMContentLoaded', () => {
         const baseUrl = @json(url('/ban-hang/products'));
         const searchUrl = @json(url('/ban-hang/products/search'));
         const createPaymentUrl = @json(url('/ban-hang/create-payment'));
+        const printInvoiceUrl = @json(url('/ban-hang/in-hoa-don'));
         const checkoutUrl = @json(url('/ban-hang/checkout'));
         const settingsUrl = @json($canManageSettings ? route('settings.payment.edit') : null);
         const loginUrl = @json(route('login'));
@@ -195,6 +207,9 @@
         const clearScanButton = document.getElementById('clear-scan-button');
         const suggestionsPanel = document.getElementById('suggestions-panel');
         const resetCartButton = document.getElementById('reset-cart-button');
+        const printInvoiceButton = document.getElementById('print-invoice-button');
+        const printInvoiceButtonLabel = document.getElementById('print-invoice-button-label');
+        const invoicePrintFrame = document.getElementById('invoice-print-frame');
         const checkoutButton = document.getElementById('checkout-button');
         const paymentMethodSelect = document.getElementById('payment-method-select');
         const statusBox = document.getElementById('status-box');
@@ -449,20 +464,24 @@
 
         const getCartSignature = () => JSON.stringify(buildCheckoutItems());
 
-        const resetTransferQrState = () => {
+        const hideTransferQrUi = () => {
             window.clearTimeout(qrDebounceTimer);
             if (qrAbortController) {
                 qrAbortController.abort();
                 qrAbortController = null;
             }
-            activePaymentToken = null;
-            activePaymentSignature = null;
-            latestPayments = [];
             transferQrLoading.classList.add('hidden');
             transferQrError.classList.add('hidden');
             transferQrError.innerHTML = '';
             transferQrCards.innerHTML = '';
             transferQrSection.classList.add('hidden');
+        };
+
+        const resetTransferQrState = () => {
+            activePaymentToken = null;
+            activePaymentSignature = null;
+            latestPayments = [];
+            hideTransferQrUi();
         };
 
         const openQrZoom = (payment) => {
@@ -539,8 +558,21 @@
                 0
             );
 
-            if (paymentMethod !== 'transfer' || !items.length || subtotal <= 0) {
+            const signature = getCartSignature();
+
+            if (!items.length || subtotal <= 0) {
                 resetTransferQrState();
+                return;
+            }
+
+            if (activePaymentSignature && activePaymentSignature !== signature) {
+                activePaymentToken = null;
+                activePaymentSignature = null;
+                latestPayments = [];
+            }
+
+            if (paymentMethod !== 'transfer') {
+                hideTransferQrUi();
                 return;
             }
 
@@ -554,8 +586,8 @@
                 return;
             }
 
-            const signature = getCartSignature();
             if (activePaymentToken && activePaymentSignature === signature && latestPayments.length > 0) {
+                renderTransferQrCards(latestPayments);
                 return;
             }
 
@@ -630,6 +662,134 @@
                 runFetch();
             } else {
                 qrDebounceTimer = window.setTimeout(runFetch, 220);
+            }
+        };
+
+        const waitForPrintImages = (doc, timeoutMs = 8000) => {
+            const images = Array.from(doc.querySelectorAll('img'));
+            if (!images.length) {
+                return Promise.resolve({ hadError: false });
+            }
+
+            let hadError = false;
+            const loaders = images.map((img) => new Promise((resolve) => {
+                if (img.complete) {
+                    if (img.naturalWidth === 0) {
+                        hadError = true;
+                    }
+                    resolve();
+                    return;
+                }
+
+                img.addEventListener('load', () => resolve(), { once: true });
+                img.addEventListener('error', () => {
+                    hadError = true;
+                    resolve();
+                }, { once: true });
+            }));
+
+            return Promise.race([
+                Promise.all(loaders).then(() => ({ hadError })),
+                new Promise((resolve) => window.setTimeout(() => resolve({ hadError: true }), timeoutMs)),
+            ]);
+        };
+
+        const printInvoiceHtml = async (html) => {
+            const frameWindow = invoicePrintFrame?.contentWindow;
+            const frameDoc = invoicePrintFrame?.contentDocument || frameWindow?.document;
+
+            if (!frameWindow || !frameDoc) {
+                setStatus('Trình duyệt không hỗ trợ khung in hóa đơn.', 'error');
+                return;
+            }
+
+            frameDoc.open();
+            frameDoc.write(html);
+            frameDoc.close();
+
+            const { hadError } = await waitForPrintImages(frameDoc, 8000);
+
+            await new Promise((resolve) => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
+
+            frameWindow.focus();
+            frameWindow.print();
+
+            if (hadError) {
+                setStatus('Đã mở in hóa đơn. Vui lòng kiểm tra mã QR nếu kết nối mạng chậm.', 'warning');
+            } else {
+                setStatus('Đã mở hộp thoại in hóa đơn kèm mã QR chuyển khoản.', 'success');
+            }
+        };
+
+        const handlePrintInvoice = async () => {
+            if (!cart.size) {
+                setStatus('Chưa có sản phẩm để in hóa đơn.', 'warning');
+                focusScanner();
+                return;
+            }
+
+            if (!isAuthenticated) {
+                setStatus('Vui lòng đăng nhập để in hóa đơn kèm mã QR thanh toán.', 'warning');
+                focusScanner();
+                return;
+            }
+
+            const items = buildCheckoutItems();
+            const signature = getCartSignature();
+            const reusableToken = activePaymentSignature === signature ? activePaymentToken : null;
+
+            if (printInvoiceButton) {
+                printInvoiceButton.disabled = true;
+            }
+            if (printInvoiceButtonLabel) {
+                printInvoiceButtonLabel.textContent = 'Đang tạo hóa đơn & QR...';
+            }
+            setStatus('Đang chuẩn bị hóa đơn và tải mã QR chuyển khoản...', 'info');
+
+            try {
+                const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
+                const response = await fetch(printInvoiceUrl, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Accept': 'application/json',
+                        'X-CSRF-TOKEN': csrfToken,
+                    },
+                    body: JSON.stringify({
+                        items,
+                        payment_token: reusableToken,
+                    }),
+                });
+
+                const payload = await response.json().catch(() => ({}));
+
+                if (!response.ok || !payload.html) {
+                    setStatus(payload.message || 'Không thể tạo hóa đơn để in.', 'error');
+                    focusScanner();
+                    return;
+                }
+
+                activePaymentToken = payload.payment_token || activePaymentToken;
+                activePaymentSignature = signature;
+                if (Array.isArray(payload.payments) && payload.payments.length > 0) {
+                    latestPayments = payload.payments;
+                    if (paymentMethodSelect?.value === 'transfer') {
+                        transferQrSection.classList.remove('hidden');
+                        renderTransferQrCards(latestPayments);
+                    }
+                }
+
+                await printInvoiceHtml(payload.html);
+            } catch (error) {
+                setStatus('Không thể kết nối máy chủ để in hóa đơn.', 'error');
+            } finally {
+                if (printInvoiceButton) {
+                    printInvoiceButton.disabled = false;
+                }
+                if (printInvoiceButtonLabel) {
+                    printInvoiceButtonLabel.textContent = 'In hóa đơn (kèm QR)';
+                }
+                focusScanner();
             }
         };
 
@@ -749,13 +909,15 @@
             cartItemsContainer.classList.remove('hidden');
             cartItemsContainer.innerHTML = items.map((item) => {
                 const compositeKey = getCartKey(item);
+                const qty = Number(item.cart_quantity || 1);
+                const stockQty = Number(item.quantity || qty);
                 const branchBadge = isMultiBranch && item.branch_name
                     ? `<span class="inline-flex rounded-full px-2 py-0.5 text-[10px] font-bold ${getBranchBadgeClass(item.branch_key)}">${escapeHtml(item.branch_name)}</span>`
                     : '';
 
                 return `
-                    <div class="flex items-center justify-between gap-3 px-4 py-3">
-                        <div class="flex min-w-0 items-center gap-3">
+                    <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                        <div class="flex min-w-0 flex-1 items-center gap-3">
                             <div class="flex h-12 w-12 flex-none items-center justify-center overflow-hidden rounded-xl bg-slate-100 ring-1 ring-slate-200">
                                 ${item.image_url ? `<img src="${escapeHtml(item.image_url)}" alt="${escapeHtml(item.name)}" class="h-full w-full object-cover">` : '<span class="text-[10px] font-semibold uppercase text-slate-400">No ảnh</span>'}
                             </div>
@@ -764,21 +926,66 @@
                                     ${branchBadge}
                                     <p class="truncate font-medium">${escapeHtml(item.name)}</p>
                                 </div>
-                                <p class="text-sm text-slate-500">#${escapeHtml(item.public_id_display || item.public_id || item.id)}</p>
+                                <p class="text-sm text-slate-500">#${escapeHtml(item.public_id_display || item.public_id || item.id)} · ${formatMoney(item.sale_price)}</p>
                             </div>
                         </div>
-                        <div class="flex items-center gap-3">
-                            <div class="text-right">
-                                <p class="font-semibold">${formatMoney(Number(item.sale_price || 0) * Number(item.cart_quantity || 1))}</p>
-                                <p class="text-xs text-slate-500">SL: ${Number(item.cart_quantity || 1)} x ${formatMoney(item.sale_price)}</p>
+                        <div class="flex items-center gap-2.5">
+                            <div class="inline-flex items-center rounded-lg border border-slate-300 bg-white">
+                                <button type="button" data-qty-dec="${escapeHtml(compositeKey)}" class="px-2.5 py-1 text-sm font-bold text-slate-700 hover:bg-slate-100" aria-label="Giảm số lượng">−</button>
+                                <span class="min-w-[2rem] text-center text-sm font-semibold tabular-nums text-slate-900">${qty}</span>
+                                <button type="button" data-qty-inc="${escapeHtml(compositeKey)}" class="px-2.5 py-1 text-sm font-bold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40" aria-label="Tăng số lượng" ${qty >= stockQty ? 'disabled' : ''}>+</button>
                             </div>
-                            <button type="button" data-remove-key="${escapeHtml(compositeKey)}" class="rounded-lg border border-slate-300 px-3 py-1 text-sm text-slate-600 hover:bg-slate-50">
+                            <div class="min-w-[82px] text-right">
+                                <p class="font-semibold tabular-nums">${formatMoney(Number(item.sale_price || 0) * qty)}</p>
+                            </div>
+                            <button type="button" data-remove-key="${escapeHtml(compositeKey)}" class="rounded-lg border border-slate-300 px-2.5 py-1 text-sm text-slate-600 hover:bg-slate-50">
                                 Xóa
                             </button>
                         </div>
                     </div>
                 `;
             }).join('');
+
+            cartItemsContainer.querySelectorAll('[data-qty-dec]').forEach((button) => {
+                button.addEventListener('click', () => {
+                    const key = button.getAttribute('data-qty-dec');
+                    const entry = cart.get(key);
+                    if (!entry) {
+                        return;
+                    }
+                    const nextQty = Number(entry.cart_quantity || 1) - 1;
+                    if (nextQty <= 0) {
+                        cart.delete(key);
+                        setStatus('Đã xóa sản phẩm khỏi hóa đơn.', 'warning');
+                    } else {
+                        cart.set(key, { ...entry, cart_quantity: nextQty });
+                        setStatus(`Đã giảm số lượng ${entry.name} còn ${nextQty}.`, 'info');
+                    }
+                    renderCart();
+                    focusScanner();
+                });
+            });
+
+            cartItemsContainer.querySelectorAll('[data-qty-inc]').forEach((button) => {
+                button.addEventListener('click', () => {
+                    const key = button.getAttribute('data-qty-inc');
+                    const entry = cart.get(key);
+                    if (!entry) {
+                        return;
+                    }
+                    const currentQty = Number(entry.cart_quantity || 1);
+                    const stockQty = Number(entry.quantity || 0);
+                    if (currentQty >= stockQty) {
+                        setStatus('Sản phẩm này không còn đủ tồn kho để thêm vào hóa đơn.', 'error');
+                        focusScanner();
+                        return;
+                    }
+                    cart.set(key, { ...entry, cart_quantity: currentQty + 1 });
+                    setStatus(`Đã tăng số lượng ${entry.name} lên ${currentQty + 1}.`, 'success');
+                    renderCart();
+                    focusScanner();
+                });
+            });
 
             cartItemsContainer.querySelectorAll('[data-remove-key]').forEach((button) => {
                 button.addEventListener('click', () => {
@@ -944,6 +1151,8 @@
             setStatus('Đã làm mới hóa đơn.', 'warning');
             focusScanner();
         });
+
+        printInvoiceButton?.addEventListener('click', handlePrintInvoice);
 
         checkoutButton.addEventListener('click', async () => {
             if (!cart.size) {

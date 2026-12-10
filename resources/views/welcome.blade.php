@@ -229,8 +229,8 @@
                                                 @endif
                                             </div>
 
-                                            {{-- Unified Compact 3-Metric KPI Strip (Current Month Unpaid Only) --}}
-                                            <div class="grid grid-cols-3 divide-x divide-slate-200/80 overflow-hidden rounded-xl border border-slate-200/80 bg-slate-50/70">
+                                            {{-- Unified Compact 2-Metric KPI Strip (Current Month Unpaid Only) --}}
+                                            <div class="grid grid-cols-2 divide-x divide-slate-200/80 overflow-hidden rounded-xl border border-slate-200/80 bg-slate-50/70">
                                                 <div class="bg-emerald-50/70 px-3.5 py-2.5">
                                                     <p class="text-[10px] font-bold uppercase tracking-wider text-emerald-700">Chưa thanh toán</p>
                                                     <p class="mt-0.5 text-sm font-extrabold tabular-nums text-emerald-800 sm:text-base">
@@ -246,12 +246,6 @@
                                                     <p class="text-[10px] font-bold uppercase tracking-wider text-slate-500">SL đã bán (T{{ $currentMonthLabel ?? now()->format('m/Y') }})</p>
                                                     <p class="mt-0.5 text-sm font-extrabold tabular-nums text-sky-700 sm:text-base">
                                                         {{ number_format((int) ($branchResult['total_sold'] ?? 0)) }} <span class="text-[11px] font-semibold text-slate-400">SP</span>
-                                                    </p>
-                                                </div>
-                                                <div class="px-3.5 py-2.5">
-                                                    <p class="text-[10px] font-bold uppercase tracking-wider text-slate-500">SL tồn</p>
-                                                    <p class="mt-0.5 text-sm font-extrabold tabular-nums text-slate-900 sm:text-base">
-                                                        {{ number_format((int) ($branchResult['total_stock'] ?? 0)) }} <span class="text-[11px] font-semibold text-slate-400">SP</span>
                                                     </p>
                                                 </div>
                                             </div>

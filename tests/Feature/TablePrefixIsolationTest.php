@@ -373,6 +373,27 @@ class TablePrefixIsolationTest extends TestCase
         $cs1Ref = (string) $paymentResponse->json('payments.0.payment_reference');
         $cs2Ref = (string) $paymentResponse->json('payments.1.payment_reference');
 
+        // Print invoice before checkout for combined multi-branch cart includes both branches' items & VietQR codes
+        $invoiceResponse = $this->postJson(route('sales.printInvoice'), [
+            'items' => [
+                ['branch_key' => 'cs1', 'id' => $cs1['product']->id, 'quantity' => 2],
+                ['branch_key' => 'cs2', 'id' => $cs2['product']->id, 'quantity' => 1],
+            ],
+            'payment_token' => $paymentToken,
+        ]);
+
+        $invoiceResponse->assertOk()
+            ->assertJsonPath('payment_token', $paymentToken)
+            ->assertJsonPath('total', 550000)
+            ->assertJsonPath('total_quantity', 3);
+
+        $invoiceHtml = (string) $invoiceResponse->json('html');
+        $this->assertStringContainsString('Áo sơ mi CS1', $invoiceHtml);
+        $this->assertStringContainsString('Quần jean CS2', $invoiceHtml);
+        $this->assertStringContainsString('550.000', $invoiceHtml);
+        $this->assertStringContainsString('vietcombank-1111111111-compact2.png?amount=300000', $invoiceHtml);
+        $this->assertStringContainsString('mb-2222222222-compact2.png?amount=250000', $invoiceHtml);
+
         // Checkout with the payment token splits stock deduction & revenue cleanly into CS1 and CS2
         $checkoutResponse = $this->postJson(route('sales.checkout'), [
             'items' => [
