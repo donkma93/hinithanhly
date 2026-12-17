@@ -188,19 +188,27 @@ class SalesController extends Controller
         $paymentMethod = $data['payment_method'];
         $paymentToken = $data['payment_token'] ?? null;
         $branchReferences = [];
+        $matchedPaymentToken = null;
 
-        // If a payment token is provided, verify it exists and matches the cart items
-        if ($paymentToken) {
-            $cached = Cache::pull("sales.payment.{$paymentToken}");
-            if (! $cached || ! isset($cached['items']) || $cached['items'] !== $items) {
-                return response()->json(['message' => 'Mã thanh toán không hợp lệ hoặc đã hết hạn.'], 422);
+        // Read (do not pull yet) so a failed checkout attempt never burns the token.
+        // If the token expired, was evicted from cache, or lagged behind a rapid cart edit,
+        // proceed gracefully without blocking checkout (transfer reference simply stays null).
+        if (is_string($paymentToken) && $paymentToken !== '') {
+            try {
+                $cached = Cache::get("sales.payment.{$paymentToken}");
+            } catch (\Throwable) {
+                $cached = null;
             }
 
-            if (isset($cached['branch_references']) && is_array($cached['branch_references'])) {
-                $branchReferences = $cached['branch_references'];
-            } elseif (isset($cached['reference'])) {
-                $defaultKey = $this->branchManager->currentBranch()['key'];
-                $branchReferences[$defaultKey] = $cached['reference'];
+            if (is_array($cached) && isset($cached['items']) && $cached['items'] === $items) {
+                $matchedPaymentToken = $paymentToken;
+
+                if (isset($cached['branch_references']) && is_array($cached['branch_references'])) {
+                    $branchReferences = $cached['branch_references'];
+                } elseif (isset($cached['reference'])) {
+                    $defaultKey = $this->branchManager->currentBranch()['key'];
+                    $branchReferences[$defaultKey] = $cached['reference'];
+                }
             }
         }
 
@@ -272,9 +280,9 @@ class SalesController extends Controller
 
                     $payloadItems[] = [
                         'id' => $product->id,
-                        'public_id' => $product->public_id,
-                        'public_id_display' => $product->public_id_display,
-                        'name' => $product->name,
+                        'public_id' => filled($product->public_id) ? (string) $product->public_id : (string) $product->id,
+                        'public_id_display' => filled($product->public_id) ? $product->public_id_display : (string) $product->id,
+                        'name' => filled($product->name) ? (string) $product->name : 'SP #'.$product->id,
                         'quantity' => $qty,
                         'unit_price' => (float) $product->sale_price,
                         'line_total' => (float) $lineTotal,
@@ -344,6 +352,14 @@ class SalesController extends Controller
                 $conn->commit();
             }
 
+            if ($matchedPaymentToken !== null) {
+                try {
+                    Cache::forget("sales.payment.{$matchedPaymentToken}");
+                } catch (\Throwable) {
+                    // Non-fatal: sale is already committed
+                }
+            }
+
             $firstSale = $createdSales[0];
             $branchNames = array_column($createdSales, 'branch_name');
             $message = count($createdSales) > 1
@@ -360,12 +376,23 @@ class SalesController extends Controller
             ]);
         } catch (\Throwable $e) {
             $this->rollbackConnections($startedConnections);
+            report($e);
             Log::error('Sales checkout failed', [
                 'message' => $e->getMessage(),
+                'items_count' => count($items),
+                'payment_method' => $paymentMethod,
                 'exception' => $e,
             ]);
 
-            return response()->json(['message' => 'Lỗi khi chốt hoá đơn. Vui lòng thử lại.'], 500);
+            $errorId = $request->attributes->get('system_error_uuid');
+            $userMessage = $errorId
+                ? "Lỗi khi chốt hoá đơn (Mã lỗi: {$errorId}). Vui lòng thử lại."
+                : 'Lỗi khi chốt hoá đơn. Vui lòng thử lại.';
+
+            return response()->json([
+                'message' => $userMessage,
+                'error_id' => $errorId,
+            ], 500);
         }
     }
 
@@ -712,9 +739,14 @@ class SalesController extends Controller
             ];
         }
 
-        ksort($normalized);
+        $result = array_values($normalized);
+        usort($result, static function (array $a, array $b): int {
+            $branchCmp = strcmp($a['branch_key'], $b['branch_key']);
 
-        return array_values($normalized);
+            return $branchCmp !== 0 ? $branchCmp : ($a['id'] <=> $b['id']);
+        });
+
+        return $result;
     }
 
     /**

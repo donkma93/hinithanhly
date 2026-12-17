@@ -151,6 +151,8 @@
                     <div id="transfer-qr-cards" class="space-y-3"></div>
                 </div>
 
+                <div id="checkout-feedback" class="mt-3 hidden rounded-xl px-3.5 py-2.5 text-sm font-medium ring-1"></div>
+
                 <button id="checkout-button" type="button" class="mt-4 w-full rounded-xl bg-emerald-500 px-4 py-3 font-semibold text-white transition hover:bg-emerald-600 disabled:cursor-not-allowed disabled:opacity-60">
                     Hoàn tất bán hàng
                 </button>
@@ -196,6 +198,7 @@
         const suggestionsPanel = document.getElementById('suggestions-panel');
         const resetCartButton = document.getElementById('reset-cart-button');
         const checkoutButton = document.getElementById('checkout-button');
+        const checkoutFeedback = document.getElementById('checkout-feedback');
         const paymentMethodSelect = document.getElementById('payment-method-select');
         const statusBox = document.getElementById('status-box');
         const cartItemsContainer = document.getElementById('cart-items');
@@ -248,6 +251,8 @@
         let activePaymentToken = null;
         let activePaymentSignature = null;
         let latestPayments = [];
+        let isSubmittingCheckout = false;
+        let interactingWithControl = false;
 
         const escapeHtml = (value) => String(value ?? '')
             .replace(/&/g, '&amp;')
@@ -256,7 +261,19 @@
             .replace(/"/g, '&quot;')
             .replace(/'/g, '&#39;');
 
-        const focusScanner = () => window.requestAnimationFrame(() => scannerInput.focus());
+        const focusScanner = () => window.requestAnimationFrame(() => {
+            if (isSubmittingCheckout || interactingWithControl) {
+                return;
+            }
+            if (qrZoomModal && !qrZoomModal.classList.contains('hidden')) {
+                return;
+            }
+            try {
+                scannerInput.focus({ preventScroll: true });
+            } catch (e) {
+                scannerInput.focus();
+            }
+        });
 
         const normalizeSearchTerm = (value) => String(value || '').trim();
 
@@ -445,7 +462,11 @@
                 id: Number(item.id),
                 quantity: Number(item.cart_quantity || 1),
             }))
-            .sort((a, b) => `${a.branch_key}:${a.id}`.localeCompare(`${b.branch_key}:${b.id}`));
+            .sort((a, b) => {
+                if (a.branch_key < b.branch_key) return -1;
+                if (a.branch_key > b.branch_key) return 1;
+                return a.id - b.id;
+            });
 
         const getCartSignature = () => JSON.stringify(buildCheckoutItems());
 
@@ -598,6 +619,10 @@
                         return;
                     }
 
+                    if (getCartSignature() !== signature || (paymentMethodSelect?.value || 'cash') !== 'transfer') {
+                        return;
+                    }
+
                     activePaymentToken = payload.payment_token || null;
                     activePaymentSignature = signature;
 
@@ -633,9 +658,67 @@
             }
         };
 
+        const setCheckoutFeedback = (message = '', tone = 'info') => {
+            if (!checkoutFeedback) {
+                return;
+            }
+            if (!message) {
+                checkoutFeedback.classList.add('hidden');
+                checkoutFeedback.textContent = '';
+                return;
+            }
+            checkoutFeedback.textContent = message;
+            checkoutFeedback.className = 'mt-3 rounded-xl px-3.5 py-2.5 text-sm font-medium ring-1';
+            if (tone === 'success') {
+                checkoutFeedback.classList.add('bg-emerald-50', 'text-emerald-700', 'ring-emerald-200');
+            } else if (tone === 'error') {
+                checkoutFeedback.classList.add('bg-rose-50', 'text-rose-700', 'ring-rose-200');
+            } else if (tone === 'warning') {
+                checkoutFeedback.classList.add('bg-amber-50', 'text-amber-700', 'ring-amber-200');
+            } else {
+                checkoutFeedback.classList.add('bg-slate-50', 'text-slate-600', 'ring-slate-200');
+            }
+        };
+
+        const resolveHttpErrorMessage = (status, payload) => {
+            if (status === 401) {
+                return 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại để chốt hóa đơn.';
+            }
+            if (status === 419) {
+                return 'Phiên làm việc đã hết hạn. Vui lòng tải lại trang và thử lại.';
+            }
+            if (payload && typeof payload === 'object') {
+                if (payload.errors && typeof payload.errors === 'object') {
+                    const firstGroup = Object.values(payload.errors)[0];
+                    if (Array.isArray(firstGroup) && firstGroup.length > 0) {
+                        return String(firstGroup[0]);
+                    }
+                }
+                if (payload.message) {
+                    return String(payload.message);
+                }
+            }
+            return `Lỗi khi chốt hoá đơn (HTTP ${status}). Vui lòng thử lại.`;
+        };
+
         const completeCheckout = async (paymentMethod, paymentToken = null) => {
+            if (isSubmittingCheckout) {
+                return false;
+            }
+
             const items = buildCheckoutItems();
+            isSubmittingCheckout = true;
             checkoutButton.disabled = true;
+            const originalButtonText = checkoutButton.textContent;
+            checkoutButton.textContent = 'Đang chốt hóa đơn...';
+            setCheckoutFeedback('', 'info');
+
+            // Cancel any pending background QR request so it cannot race with checkout
+            window.clearTimeout(qrDebounceTimer);
+            if (qrAbortController) {
+                qrAbortController.abort();
+                qrAbortController = null;
+            }
 
             try {
                 const token = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
@@ -653,8 +736,12 @@
                 const payload = await checkoutResp.json().catch(() => ({}));
 
                 if (!checkoutResp.ok) {
-                    setStatus(payload.message || 'Lỗi khi chốt hoá đơn.', 'error');
-                    focusScanner();
+                    // Always invalidate local token on failure so retries never reuse a dead token
+                    activePaymentToken = null;
+                    activePaymentSignature = null;
+                    const errMsg = resolveHttpErrorMessage(checkoutResp.status, payload);
+                    setStatus(errMsg, 'error');
+                    setCheckoutFeedback(errMsg, 'error');
                     return false;
                 }
 
@@ -665,15 +752,22 @@
                 lastProductEmpty.classList.remove('hidden');
                 lastProductBox.classList.add('hidden');
                 hideSuggestions();
-                setStatus(payload.message || 'Chốt hoá đơn thành công.', 'success');
-                focusScanner();
+                const okMsg = payload.message || 'Chốt hoá đơn thành công.';
+                setStatus(okMsg, 'success');
+                setCheckoutFeedback(okMsg, 'success');
                 return true;
             } catch (err) {
-                setStatus('Lỗi khi chốt hoá đơn.', 'error');
-                focusScanner();
+                activePaymentToken = null;
+                activePaymentSignature = null;
+                const netMsg = 'Không thể kết nối máy chủ khi chốt hoá đơn. Vui lòng thử lại.';
+                setStatus(netMsg, 'error');
+                setCheckoutFeedback(netMsg, 'error');
                 return false;
             } finally {
+                isSubmittingCheckout = false;
                 checkoutButton.disabled = false;
+                checkoutButton.textContent = originalButtonText;
+                focusScanner();
             }
         };
 
@@ -794,6 +888,7 @@
         };
 
         const addProduct = (product) => {
+            setCheckoutFeedback('', 'info');
             const normalizedProduct = {
                 ...product,
                 branch_key: product.branch_key || currentBranchKey,
@@ -937,6 +1032,7 @@
             cart.clear();
             closeQrZoom();
             resetTransferQrState();
+            setCheckoutFeedback('', 'info');
             renderCart();
             lastProductEmpty.classList.remove('hidden');
             lastProductBox.classList.add('hidden');
@@ -967,11 +1063,15 @@
 
         scannerInput.addEventListener('blur', () => {
             window.setTimeout(() => {
+                if (isSubmittingCheckout || interactingWithControl) {
+                    return;
+                }
+
                 const active = document.activeElement;
 
                 if (active && active !== document.body && active !== document.documentElement) {
                     try {
-                        if (typeof active.closest === 'function' && active.closest('input, textarea, select, [contenteditable]')) {
+                        if (typeof active.closest === 'function' && active.closest('input, textarea, select, button, a, label, [contenteditable]')) {
                             return;
                         }
                     } catch (e) {
@@ -984,10 +1084,15 @@
         });
 
         document.addEventListener('pointerdown', (event) => {
-            if (event.target instanceof HTMLElement && event.target.closest('#suggestions-panel, #suggestions-panel *, #qr-zoom-modal, #qr-zoom-modal *, input, button, a, textarea, select')) {
+            if (event.target instanceof HTMLElement && event.target.closest('#suggestions-panel, #suggestions-panel *, #qr-zoom-modal, #qr-zoom-modal *, input, button, a, label, textarea, select')) {
+                interactingWithControl = true;
+                window.setTimeout(() => {
+                    interactingWithControl = false;
+                }, 400);
                 return;
             }
 
+            interactingWithControl = false;
             focusScanner();
         });
 

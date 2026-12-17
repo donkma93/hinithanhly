@@ -503,4 +503,119 @@ class SalesScreenTest extends TestCase
             \Illuminate\Support\Carbon::setTestNow();
         }
     }
+
+    public function test_sales_checkout_handles_multiple_distinct_products_null_public_id_and_expired_or_retried_payment_token(): void
+    {
+        $user = User::create([
+            'name' => 'Thu ngân nhiều SP',
+            'email' => 'multi-item-checkout@example.com',
+            'password' => 'password',
+        ]);
+        $this->actingAs($user);
+
+        $category = Category::create(['name' => 'Thời trang', 'is_active' => true]);
+        $supplier = Supplier::create([
+            'responsible_user_id' => $user->id,
+            'type' => 'cho_tang',
+            'name' => 'NCC nhiều SP',
+        ]);
+        $consignment = ConsignmentNote::create([
+            'responsible_user_id' => $user->id,
+            'supplier_id' => $supplier->id,
+            'sent_date' => now()->toDateString(),
+            'quantity' => 15,
+        ]);
+
+        $p1 = Product::create([
+            'consignment_note_id' => $consignment->id,
+            'supplier_id' => $supplier->id,
+            'category_id' => $category->id,
+            'created_by_id' => $user->id,
+            'name' => 'Sản phẩm 1',
+            'sale_price' => 100000,
+            'quantity' => 5,
+        ]);
+        $p2 = Product::create([
+            'consignment_note_id' => $consignment->id,
+            'supplier_id' => $supplier->id,
+            'category_id' => $category->id,
+            'created_by_id' => $user->id,
+            'name' => 'Sản phẩm 2 (null public_id)',
+            'sale_price' => 200000,
+            'quantity' => 5,
+        ]);
+        $p3 = Product::create([
+            'consignment_note_id' => $consignment->id,
+            'supplier_id' => $supplier->id,
+            'category_id' => $category->id,
+            'created_by_id' => $user->id,
+            'name' => 'Sản phẩm 3',
+            'sale_price' => 50000,
+            'quantity' => 5,
+        ]);
+
+        // Simulate a legacy product whose public_id column is NULL
+        \Illuminate\Support\Facades\DB::table('products')->where('id', $p2->id)->update(['public_id' => null]);
+
+        \App\Models\Setting::set('bank_name', 'vietcombank');
+        \App\Models\Setting::set('bank_account', '0123456789');
+        \App\Models\Setting::set('bank_account_name', 'COHANKYGUI');
+
+        $items = [
+            ['id' => $p3->id, 'quantity' => 2],
+            ['id' => $p1->id, 'quantity' => 1],
+            ['id' => $p2->id, 'quantity' => 1],
+        ];
+
+        $paymentResp = $this->postJson(route('sales.createPayment'), ['items' => $items])->assertOk();
+        $token = (string) $paymentResp->json('payment_token');
+
+        // 1. Even if cache evicted/expired the token, transfer checkout of 3 items (including null public_id) MUST succeed!
+        \Illuminate\Support\Facades\Cache::forget("sales.payment.{$token}");
+
+        $checkoutResp = $this->postJson(route('sales.checkout'), [
+            'items' => $items,
+            'payment_method' => 'transfer',
+            'payment_token' => $token,
+        ])->assertOk();
+
+        $sale = Sale::query()->findOrFail($checkoutResp->json('sale_id'));
+        $this->assertSame(400000.0, (float) $sale->total_amount);
+        $this->assertSame(3, $sale->items_count);
+        $this->assertSame(3, $sale->items()->count());
+        $this->assertSame((string) $p2->id, $sale->items()->where('product_id', $p2->id)->value('product_public_id'));
+        $this->assertSame(4, $p1->fresh()->quantity);
+        $this->assertSame(4, $p2->fresh()->quantity);
+        $this->assertSame(3, $p3->fresh()->quantity);
+
+        // 2. If a payment token is valid, a second failed attempt (over-stock) does NOT prevent checking out once corrected
+        $validPayment = $this->postJson(route('sales.createPayment'), [
+            'items' => [
+                ['id' => $p1->id, 'quantity' => 1],
+                ['id' => $p3->id, 'quantity' => 1],
+            ],
+        ])->assertOk();
+        $validToken = (string) $validPayment->json('payment_token');
+
+        $this->postJson(route('sales.checkout'), [
+            'items' => [
+                ['id' => $p1->id, 'quantity' => 99],
+                ['id' => $p3->id, 'quantity' => 1],
+            ],
+            'payment_method' => 'transfer',
+            'payment_token' => $validToken,
+        ])->assertStatus(422);
+
+        $this->postJson(route('sales.checkout'), [
+            'items' => [
+                ['id' => $p1->id, 'quantity' => 1],
+                ['id' => $p3->id, 'quantity' => 1],
+            ],
+            'payment_method' => 'transfer',
+            'payment_token' => $validToken,
+        ])->assertOk();
+
+        $this->assertSame(3, $p1->fresh()->quantity);
+        $this->assertSame(2, $p3->fresh()->quantity);
+    }
 }

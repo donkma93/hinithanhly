@@ -502,6 +502,7 @@ class ProductController extends Controller
         $redirectTarget = $this->resolveReturnRedirectUrl($request);
 
         if ($product->isReturned()) {
+            return redirect()->route('products.index')->with('status', 'Sản phẩm này đã được trả cho người gửi rồi.');
             return redirect()->to($redirectTarget)->with('status', 'Sản phẩm này đã được trả cho người gửi rồi.');
         }
 
@@ -529,6 +530,7 @@ class ProductController extends Controller
             ],
         ]);
 
+        return redirect()->route('products.index')->with('status', 'Đã đánh dấu sản phẩm đã trả cho người gửi. Sản phẩm này sẽ không bán được nữa.');
         return redirect()->to($redirectTarget)->with('status', 'Đã đánh dấu sản phẩm đã trả cho người gửi. Sản phẩm này sẽ không bán được nữa.');
     }
 
