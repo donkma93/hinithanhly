@@ -240,6 +240,7 @@ class SalesController extends Controller
             }
 
             $createdSales = [];
+            $pendingAudits = [];
             $authUser = auth()->user();
 
             foreach ($groupedByBranch as $branchKey => $branchItems) {
@@ -247,11 +248,24 @@ class SalesController extends Controller
                 $connName = $branch['connection'];
                 $conn = DB::connection($connName);
 
+                $branchProductIds = array_values(array_unique(array_column($branchItems, 'id')));
+                $lockedProducts = Product::on($connName)
+                    ->with([
+                        'supplier:id,type',
+                        'consignmentNote:id,sent_date',
+                    ])
+                    ->whereIn('id', $branchProductIds)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get()
+                    ->keyBy('id');
+
                 $payloadItems = [];
                 $total = 0;
 
                 foreach ($branchItems as $item) {
-                    $product = Product::on($connName)->lockForUpdate()->find($item['id']);
+                    /** @var Product|null $product */
+                    $product = $lockedProducts->get($item['id']);
 
                     if (! $product) {
                         $this->rollbackConnections($startedConnections);
@@ -279,11 +293,22 @@ class SalesController extends Controller
                     $lineTotal = (float) $product->sale_price * $qty;
                     $total += $lineTotal;
 
+                    $safePublicId = mb_substr(
+                        filled($product->public_id) ? (string) $product->public_id : (string) $product->id,
+                        0,
+                        26
+                    );
+                    $safeName = mb_substr(
+                        filled($product->name) ? (string) $product->name : 'SP #'.$product->id,
+                        0,
+                        255
+                    );
+
                     $payloadItems[] = [
                         'id' => $product->id,
-                        'public_id' => filled($product->public_id) ? (string) $product->public_id : (string) $product->id,
+                        'public_id' => $safePublicId,
                         'public_id_display' => filled($product->public_id) ? $product->public_id_display : (string) $product->id,
-                        'name' => filled($product->name) ? (string) $product->name : 'SP #'.$product->id,
+                        'name' => $safeName,
                         'quantity' => $qty,
                         'unit_price' => (float) $product->sale_price,
                         'line_total' => (float) $lineTotal,
@@ -314,15 +339,22 @@ class SalesController extends Controller
                     ]);
                 }
 
-                $audit = AuditLog::on($connName)->create([
+                $saleIndex = count($createdSales);
+                $createdSales[] = [
+                    'branch_key' => $branch['key'],
+                    'branch_name' => $branch['name'],
+                    'audit_id' => null,
+                    'sale_id' => $sale->id,
+                    'sale_public_id' => $sale->public_id,
+                    'total_amount' => (float) $total,
+                    'payment_method' => $sale->payment_method,
+                    'payment_reference' => $sale->payment_reference,
+                ];
+
+                $pendingAudits[] = [
+                    'sale_index' => $saleIndex,
+                    'connection' => $connName,
                     'user_id' => $branchUserId,
-                    'action' => 'sales.checkout',
-                    'method' => $request->method(),
-                    'route_name' => 'sales.checkout',
-                    'path' => $request->path(),
-                    'status_code' => 200,
-                    'ip_address' => $request->ip(),
-                    'user_agent' => $request->userAgent(),
                     'payload' => [
                         'branch_key' => $branch['key'],
                         'branch_name' => $branch['name'],
@@ -335,22 +367,58 @@ class SalesController extends Controller
                         'items' => $payloadItems,
                         'total' => $total,
                     ],
-                ]);
-
-                $createdSales[] = [
-                    'branch_key' => $branch['key'],
-                    'branch_name' => $branch['name'],
-                    'audit_id' => $audit->id,
-                    'sale_id' => $sale->id,
-                    'sale_public_id' => $sale->public_id,
-                    'total_amount' => (float) $total,
-                    'payment_method' => $sale->payment_method,
-                    'payment_reference' => $sale->payment_reference,
                 ];
             }
 
             foreach ($startedConnections as $conn) {
                 $conn->commit();
+            }
+
+            // Persist audit logs outside the sales transaction so a log-table or payload-size
+            // error on large multi-item orders can never roll back a completed checkout.
+            foreach ($pendingAudits as $auditEntry) {
+                try {
+                    $audit = AuditLog::on($auditEntry['connection'])->create([
+                        'user_id' => $auditEntry['user_id'],
+                        'action' => 'sales.checkout',
+                        'method' => $request->method(),
+                        'route_name' => 'sales.checkout',
+                        'path' => $request->path(),
+                        'status_code' => 200,
+                        'ip_address' => $request->ip(),
+                        'user_agent' => $request->userAgent(),
+                        'payload' => $auditEntry['payload'],
+                    ]);
+                    $createdSales[$auditEntry['sale_index']]['audit_id'] = $audit->id;
+                } catch (\Throwable $auditException) {
+                    try {
+                        $compactPayload = $auditEntry['payload'];
+                        $compactItems = $compactPayload['items'] ?? [];
+                        $compactPayload['items'] = [
+                            'truncated' => true,
+                            'lines_count' => count($compactItems),
+                            'total_quantity' => array_sum(array_column($compactItems, 'quantity')),
+                        ];
+                        $audit = AuditLog::on($auditEntry['connection'])->create([
+                            'user_id' => $auditEntry['user_id'],
+                            'action' => 'sales.checkout',
+                            'method' => $request->method(),
+                            'route_name' => 'sales.checkout',
+                            'path' => $request->path(),
+                            'status_code' => 200,
+                            'ip_address' => $request->ip(),
+                            'user_agent' => $request->userAgent(),
+                            'payload' => $compactPayload,
+                        ]);
+                        $createdSales[$auditEntry['sale_index']]['audit_id'] = $audit->id;
+                    } catch (\Throwable $fallbackException) {
+                        Log::warning('Sales checkout audit log skipped', [
+                            'message' => $fallbackException->getMessage(),
+                            'original_message' => $auditException->getMessage(),
+                            'sale_id' => $createdSales[$auditEntry['sale_index']]['sale_id'] ?? null,
+                        ]);
+                    }
+                }
             }
 
             if ($matchedPaymentToken !== null) {
@@ -507,7 +575,12 @@ class SalesController extends Controller
 
         $reusableCached = null;
         if (is_string($existingToken) && $existingToken !== '') {
-            $cached = Cache::get("sales.payment.{$existingToken}");
+            try {
+                $cached = Cache::get("sales.payment.{$existingToken}");
+            } catch (\Throwable) {
+                $cached = null;
+            }
+
             if (is_array($cached) && ($cached['items'] ?? null) === $items) {
                 $reusableCached = $cached;
             }
@@ -530,15 +603,28 @@ class SalesController extends Controller
             $branch = $availableMap->get($branchKey);
             $connName = $branch['connection'];
 
+            $branchProductIds = array_values(array_unique(array_column($branchItems, 'id')));
+            $branchProducts = Product::on($connName)
+                ->with([
+                    'supplier:id,type',
+                    'consignmentNote:id,sent_date',
+                ])
+                ->whereIn('id', $branchProductIds)
+                ->get()
+                ->keyBy('id');
+
             $branchTotal = 0.0;
             $branchUnits = 0;
             $lineItems = [];
 
             foreach ($branchItems as $item) {
-                $product = Product::on($connName)->sellable()->find($item['id']);
-                if (! $product) {
+                /** @var Product|null $product */
+                $product = $branchProducts->get($item['id']);
+                if (! $product || $product->isReturned() || $product->isConsignmentExpired()) {
                     return response()->json([
-                        'message' => "Sản phẩm ID {$item['id']} ({$branch['name']}) không tồn tại hoặc không còn bán được.",
+                        'message' => $product
+                            ? "Sản phẩm {$product->name} đã hết hạn ký gửi hoặc đã trả cho người gửi. Không thể bán trên hệ thống."
+                            : "Sản phẩm ID {$item['id']} ({$branch['name']}) không tồn tại hoặc không còn bán được.",
                     ], 422);
                 }
 
@@ -557,9 +643,9 @@ class SalesController extends Controller
 
                 $lineItems[] = [
                     'id' => $product->id,
-                    'public_id' => $product->public_id,
-                    'public_id_display' => $product->public_id_display,
-                    'name' => $product->name,
+                    'public_id' => filled($product->public_id) ? (string) $product->public_id : (string) $product->id,
+                    'public_id_display' => filled($product->public_id) ? $product->public_id_display : (string) $product->id,
+                    'name' => filled($product->name) ? (string) $product->name : 'SP #'.$product->id,
                     'quantity' => $qty,
                     'unit_price' => $unitPrice,
                     'line_total' => $lineTotal,
@@ -648,13 +734,19 @@ class SalesController extends Controller
         $token = $reusableCached !== null ? $existingToken : Str::random(24);
         $firstPayment = $payments[0];
 
-        Cache::put("sales.payment.{$token}", [
-            'items' => $items,
-            'total' => $grandTotal,
-            'reference' => $firstPayment['payment_reference'],
-            'branch_references' => $branchReferences,
-            'branch_contents' => $branchContents,
-        ], now()->addMinutes(30));
+        try {
+            Cache::put("sales.payment.{$token}", [
+                'items' => $items,
+                'total' => $grandTotal,
+                'reference' => $firstPayment['payment_reference'],
+                'branch_references' => $branchReferences,
+                'branch_contents' => $branchContents,
+            ], now()->addMinutes(30));
+        } catch (\Throwable $cacheException) {
+            Log::warning('Sales payment cache write skipped', [
+                'message' => $cacheException->getMessage(),
+            ]);
+        }
 
         return [
             'token' => $token,

@@ -110,7 +110,7 @@
             </div>
         </section>
 
-        <aside class="rounded-2xl bg-white shadow-sm ring-1 ring-slate-200">
+        <aside id="sales-cart-panel" class="rounded-2xl bg-white shadow-sm ring-1 ring-slate-200">
             <div class="flex items-center justify-between border-b border-slate-200 px-4 py-3">
                 <h2 class="font-semibold">Hóa đơn hiện tại</h2>
                 <button id="reset-cart-button" type="button" class="text-sm font-semibold text-slate-600 hover:text-slate-900">Làm mới</button>
@@ -120,7 +120,7 @@
                 Chưa quét sản phẩm nào.
             </div>
 
-            <div id="cart-items" class="hidden divide-y divide-slate-200"></div>
+            <div id="cart-items" class="hidden max-h-[55vh] overflow-y-auto divide-y divide-slate-200"></div>
 
             <div class="border-t border-slate-200 px-4 py-4">
                 <div class="flex items-center justify-between text-sm text-slate-600">
@@ -888,6 +888,8 @@
                 qrAbortController = null;
             }
 
+            let checkoutSucceeded = false;
+
             try {
                 const token = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
 
@@ -923,6 +925,7 @@
                 const okMsg = payload.message || 'Chốt hoá đơn thành công.';
                 setStatus(okMsg, 'success');
                 setCheckoutFeedback(okMsg, 'success');
+                checkoutSucceeded = true;
                 return true;
             } catch (err) {
                 activePaymentToken = null;
@@ -935,7 +938,9 @@
                 isSubmittingCheckout = false;
                 checkoutButton.disabled = false;
                 checkoutButton.textContent = originalButtonText;
-                focusScanner();
+                if (checkoutSucceeded) {
+                    focusScanner();
+                }
             }
         };
 
@@ -1261,7 +1266,15 @@
         checkoutButton.addEventListener('click', async () => {
             if (!cart.size) {
                 setStatus('Chưa có sản phẩm để chốt.', 'warning');
+                setCheckoutFeedback('Chưa có sản phẩm để chốt.', 'warning');
                 focusScanner();
+                return;
+            }
+
+            if (!isAuthenticated) {
+                const authMsg = 'Vui lòng đăng nhập để hoàn tất bán hàng.';
+                setStatus(authMsg, 'warning');
+                setCheckoutFeedback(authMsg, 'warning');
                 return;
             }
 
@@ -1278,6 +1291,9 @@
             await completeCheckout('transfer', tokenToUse);
         });
 
+        let releaseInteractionTimer = null;
+        const interactiveZoneSelector = '#sales-cart-panel, #suggestions-panel, #qr-zoom-modal, input, button, a, label, textarea, select';
+
         scannerInput.addEventListener('blur', () => {
             window.setTimeout(() => {
                 if (isSubmittingCheckout || interactingWithControl) {
@@ -1288,7 +1304,7 @@
 
                 if (active && active !== document.body && active !== document.documentElement) {
                     try {
-                        if (typeof active.closest === 'function' && active.closest('input, textarea, select, button, a, label, [contenteditable]')) {
+                        if (typeof active.closest === 'function' && active.closest(interactiveZoneSelector + ', [contenteditable]')) {
                             return;
                         }
                     } catch (e) {
@@ -1301,17 +1317,29 @@
         });
 
         document.addEventListener('pointerdown', (event) => {
-            if (event.target instanceof HTMLElement && event.target.closest('#suggestions-panel, #suggestions-panel *, #qr-zoom-modal, #qr-zoom-modal *, input, button, a, label, textarea, select')) {
+            if (event.target instanceof Element && event.target.closest(interactiveZoneSelector)) {
+                window.clearTimeout(releaseInteractionTimer);
                 interactingWithControl = true;
-                window.setTimeout(() => {
-                    interactingWithControl = false;
-                }, 400);
                 return;
             }
 
+            window.clearTimeout(releaseInteractionTimer);
             interactingWithControl = false;
             focusScanner();
         });
+
+        const scheduleReleaseInteraction = () => {
+            if (!interactingWithControl) {
+                return;
+            }
+            window.clearTimeout(releaseInteractionTimer);
+            releaseInteractionTimer = window.setTimeout(() => {
+                interactingWithControl = false;
+            }, 250);
+        };
+
+        document.addEventListener('pointerup', scheduleReleaseInteraction);
+        document.addEventListener('pointercancel', scheduleReleaseInteraction);
 
         window.addEventListener('focus', focusScanner);
         document.addEventListener('visibilitychange', () => {

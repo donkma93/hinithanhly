@@ -771,4 +771,106 @@ class SalesScreenTest extends TestCase
         ])->assertStatus(422)
             ->assertJsonPath('message', 'Sản phẩm Áo sơ mi trắng không đủ tồn kho.');
     }
+
+    public function test_sales_checkout_completes_large_multi_item_orders_for_both_cash_and_transfer(): void
+    {
+        $user = User::create([
+            'name' => 'Thu ngân đơn lớn',
+            'email' => 'large-order@example.com',
+            'password' => 'password',
+        ]);
+        $this->actingAs($user);
+
+        $category = Category::create(['name' => 'Đơn lớn', 'is_active' => true]);
+        $consignmentSupplier = Supplier::create([
+            'responsible_user_id' => $user->id,
+            'type' => 'ncc_it_san_pham',
+            'name' => 'NCC ký gửi đơn lớn',
+        ]);
+        $giftSupplier = Supplier::create([
+            'responsible_user_id' => $user->id,
+            'type' => 'cho_tang',
+            'name' => 'NCC cho tặng đơn lớn',
+        ]);
+        $consignment = ConsignmentNote::create([
+            'responsible_user_id' => $user->id,
+            'supplier_id' => $consignmentSupplier->id,
+            'sent_date' => now()->subDays(5)->toDateString(),
+            'quantity' => 200,
+        ]);
+
+        Setting::set('bank_name', 'vietcombank');
+        Setting::set('bank_account', '0123456789');
+        Setting::set('bank_account_name', 'COHANKYGUI');
+
+        $products = [];
+        for ($i = 1; $i <= 30; $i++) {
+            $useGift = $i % 3 === 0;
+            $products[] = Product::create([
+                'consignment_note_id' => $consignment->id,
+                'supplier_id' => $useGift ? $giftSupplier->id : $consignmentSupplier->id,
+                'category_id' => $category->id,
+                'created_by_id' => $user->id,
+                'name' => "Sản phẩm lớn #{$i}",
+                'sale_price' => 50000 + ($i * 1000),
+                'quantity' => 10,
+            ]);
+        }
+
+        // 1. Large TRANSFER order: 30 distinct items, varying quantities (total 60 units)
+        $transferItems = [];
+        $expectedTransferTotal = 0.0;
+        foreach ($products as $idx => $product) {
+            $qty = ($idx % 3) + 1; // 1, 2, or 3 units each
+            $transferItems[] = ['id' => $product->id, 'quantity' => $qty];
+            $expectedTransferTotal += (float) $product->sale_price * $qty;
+        }
+
+        $paymentResp = $this->postJson(route('sales.createPayment'), ['items' => $transferItems])
+            ->assertOk()
+            ->assertJsonPath('total', (int) $expectedTransferTotal);
+        $token = (string) $paymentResp->json('payment_token');
+
+        $this->postJson(route('sales.printInvoice'), [
+            'items' => $transferItems,
+            'payment_token' => $token,
+        ])->assertOk()
+            ->assertJsonPath('total', (int) $expectedTransferTotal);
+
+        $transferCheckout = $this->postJson(route('sales.checkout'), [
+            'items' => $transferItems,
+            'payment_method' => 'transfer',
+            'payment_token' => $token,
+        ])->assertOk();
+
+        $transferSale = Sale::query()->findOrFail($transferCheckout->json('sale_id'));
+        $this->assertSame('transfer', $transferSale->payment_method);
+        $this->assertSame($expectedTransferTotal, (float) $transferSale->total_amount);
+        $this->assertSame(30, $transferSale->items()->count());
+
+        // 2. Large CASH order: 30 distinct items, 2 units each (total 60 units)
+        $cashItems = [];
+        $expectedCashTotal = 0.0;
+        foreach ($products as $product) {
+            $cashItems[] = ['id' => $product->id, 'quantity' => 2];
+            $expectedCashTotal += (float) $product->sale_price * 2;
+        }
+
+        $cashCheckout = $this->postJson(route('sales.checkout'), [
+            'items' => $cashItems,
+            'payment_method' => 'cash',
+        ])->assertOk();
+
+        $cashSale = Sale::query()->findOrFail($cashCheckout->json('sale_id'));
+        $this->assertSame('cash', $cashSale->payment_method);
+        $this->assertSame($expectedCashTotal, (float) $cashSale->total_amount);
+        $this->assertSame(30, $cashSale->items()->count());
+
+        // Verify exact stock remaining for every single product
+        foreach ($products as $idx => $product) {
+            $transferQty = ($idx % 3) + 1;
+            $expectedRemaining = 10 - $transferQty - 2;
+            $this->assertSame($expectedRemaining, $product->fresh()->quantity);
+        }
+    }
 }
