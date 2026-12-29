@@ -873,4 +873,38 @@ class SalesScreenTest extends TestCase
             $this->assertSame($expectedRemaining, $product->fresh()->quantity);
         }
     }
+
+    public function test_pos_scan_routes_are_stateless_and_file_session_driver_uses_safe_locking_handler(): void
+    {
+        $sessionManager = app('session');
+        $fileDriver = $sessionManager->driver('file');
+        $this->assertInstanceOf(\App\Support\SafeFileSessionHandler::class, $fileDriver->getHandler());
+
+        // Verify SafeFileSessionHandler read/write round-trip preserves full payload
+        $tempDir = sys_get_temp_dir().DIRECTORY_SEPARATOR.'hini_safe_sess_'.uniqid();
+        @mkdir($tempDir, 0755, true);
+        try {
+            $handler = new \App\Support\SafeFileSessionHandler(app('files'), $tempDir, 120);
+            $sessionId = 'test_session_123456';
+            $payloadA = serialize(['_token' => 'abc', 'login_web_test' => 1]);
+            $payloadB = serialize(['_token' => 'xyz', 'login_web_test' => 1, 'items' => range(1, 50)]);
+
+            $this->assertTrue($handler->write($sessionId, $payloadA));
+            $this->assertSame($payloadA, $handler->read($sessionId));
+
+            $this->assertTrue($handler->write($sessionId, $payloadB));
+            $this->assertSame($payloadB, $handler->read($sessionId));
+        } finally {
+            app('files')->deleteDirectory($tempDir);
+        }
+
+        // Verify read-only POS scan/search endpoints skip StartSession middleware so rapid scanning never touches session files
+        $routes = app('router')->getRoutes();
+        foreach (['sales.search', 'sales.lookup'] as $routeName) {
+            $route = $routes->getByName($routeName);
+            $this->assertNotNull($route, "Route [{$routeName}] should exist.");
+            $excluded = $route->excludedMiddleware();
+            $this->assertContains(\Illuminate\Session\Middleware\StartSession::class, $excluded);
+        }
+    }
 }

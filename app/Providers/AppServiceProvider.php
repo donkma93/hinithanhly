@@ -10,9 +10,11 @@ use App\Repositories\Contracts\ProductRepositoryInterface;
 use App\Repositories\Contracts\SupplierRepositoryInterface;
 use App\Repositories\ProductRepository;
 use App\Repositories\SupplierRepository;
+use App\Support\SafeFileSessionHandler;
 use Illuminate\Console\Events\CommandStarting;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Session;
 use Illuminate\Support\ServiceProvider;
 use RuntimeException;
 
@@ -34,6 +36,17 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
+        $safeFileSessionFactory = function ($app): SafeFileSessionHandler {
+            return new SafeFileSessionHandler(
+                $app->make('files'),
+                (string) config('session.files'),
+                (int) config('session.lifetime')
+            );
+        };
+
+        Session::extend('file', $safeFileSessionFactory);
+        Session::extend('native', $safeFileSessionFactory);
+
         Event::listen(CommandStarting::class, function (CommandStarting $event): void {
             if (! in_array($event->command, ['db:wipe', 'migrate:fresh'], true)) {
                 return;

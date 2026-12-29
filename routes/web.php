@@ -39,9 +39,21 @@ Route::get('/', [SupplierPortalController::class, 'index'])->name('home');
 
 Route::get('/ban-hang', [SalesController::class, 'index'])->name('sales.index');
 Route::get('/ban-hang/products/search', [SalesController::class, 'search'])
+    ->withoutMiddleware([
+        \Illuminate\Session\Middleware\StartSession::class,
+        \Illuminate\View\Middleware\ShareErrorsFromSession::class,
+        \App\Http\Middleware\VerifyCsrfToken::class,
+        \App\Http\Middleware\RecordUserActivity::class,
+    ])
     ->name('sales.search');
 Route::get('/ban-hang/products/{code}', [SalesController::class, 'lookup'])
     ->where('code', '[A-Za-z0-9_\-]+')
+    ->withoutMiddleware([
+        \Illuminate\Session\Middleware\StartSession::class,
+        \Illuminate\View\Middleware\ShareErrorsFromSession::class,
+        \App\Http\Middleware\VerifyCsrfToken::class,
+        \App\Http\Middleware\RecordUserActivity::class,
+    ])
     ->name('sales.lookup');
 
 Route::middleware(['auth'])->group(function () {

@@ -248,6 +248,53 @@
         const cart = new Map();
         const validBranchKeys = new Set(configuredBranches.map((b) => b.key));
         const storageBranchKey = 'sales.selectedBranch';
+        const storageDraftCartKey = 'sales.draftCart.v1';
+
+        const saveDraftCart = () => {
+            try {
+                const serialized = Array.from(cart.values());
+                if (serialized.length > 0) {
+                    window.sessionStorage.setItem(storageDraftCartKey, JSON.stringify(serialized));
+                } else {
+                    window.sessionStorage.removeItem(storageDraftCartKey);
+                }
+            } catch (e) {
+                // Ignore storage quota / private mode errors
+            }
+        };
+
+        const clearDraftCart = () => {
+            try {
+                window.sessionStorage.removeItem(storageDraftCartKey);
+            } catch (e) {
+                // Ignore storage errors
+            }
+        };
+
+        const restoreDraftCart = () => {
+            try {
+                const raw = window.sessionStorage.getItem(storageDraftCartKey);
+                if (!raw) {
+                    return;
+                }
+                const parsed = JSON.parse(raw);
+                if (!Array.isArray(parsed)) {
+                    return;
+                }
+                parsed.forEach((entry) => {
+                    if (entry && Number(entry.id) > 0 && Number(entry.cart_quantity || 0) > 0) {
+                        const normalized = {
+                            ...entry,
+                            branch_key: entry.branch_key || currentBranchKey,
+                            branch_name: entry.branch_name || '',
+                        };
+                        cart.set(`${normalized.branch_key}:${Number(normalized.id)}`, normalized);
+                    }
+                });
+            } catch (e) {
+                clearDraftCart();
+            }
+        };
 
         let selectedBranch = 'all';
         if (isMultiBranch) {
@@ -629,6 +676,7 @@
                     const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
                     const response = await fetch(createPaymentUrl, {
                         method: 'POST',
+                        credentials: 'same-origin',
                         headers: {
                             'Content-Type': 'application/json',
                             'Accept': 'application/json',
@@ -644,6 +692,10 @@
                         transferQrLoading.classList.add('hidden');
                         transferQrCards.innerHTML = '';
                         transferQrError.classList.remove('hidden');
+                        if (response.status === 401) {
+                            transferQrError.innerHTML = `Phiên đăng nhập đã hết hạn. Giỏ hàng đã được giữ nguyên — vui lòng <a href="${escapeHtml(loginUrl)}" class="font-bold underline">đăng nhập lại</a>.`;
+                            return;
+                        }
                         const settingsLinkHtml = settingsUrl
                             ? ` <a href="${escapeHtml(settingsUrl)}" class="font-bold underline">Đi tới Cài đặt ngân hàng</a>`
                             : '';
@@ -686,11 +738,11 @@
             if (immediate) {
                 runFetch();
             } else {
-                qrDebounceTimer = window.setTimeout(runFetch, 220);
+                qrDebounceTimer = window.setTimeout(runFetch, 450);
             }
         };
 
-        const setCheckoutFeedback = (message = '', tone = 'info') => {
+        const setCheckoutFeedback = (message = '', tone = 'info', allowHtml = false) => {
             if (!checkoutFeedback) {
                 return;
             }
@@ -699,7 +751,11 @@
                 checkoutFeedback.textContent = '';
                 return;
             }
-            checkoutFeedback.textContent = message;
+            if (allowHtml) {
+                checkoutFeedback.innerHTML = message;
+            } else {
+                checkoutFeedback.textContent = message;
+            }
             checkoutFeedback.className = 'mt-3 rounded-xl px-3.5 py-2.5 text-sm font-medium ring-1';
             if (tone === 'success') {
                 checkoutFeedback.classList.add('bg-emerald-50', 'text-emerald-700', 'ring-emerald-200');
@@ -821,6 +877,7 @@
                 const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
                 const response = await fetch(printInvoiceUrl, {
                     method: 'POST',
+                    credentials: 'same-origin',
                     headers: {
                         'Content-Type': 'application/json',
                         'Accept': 'application/json',
@@ -837,7 +894,12 @@
                 if (!response.ok || !payload.html) {
                     const errMsg = resolveHttpErrorMessage(response.status, payload);
                     setStatus(errMsg, 'error');
-                    setCheckoutFeedback(errMsg, 'error');
+                    if (response.status === 401) {
+                        saveDraftCart();
+                        setCheckoutFeedback(`${escapeHtml(errMsg)} Giỏ hàng đã được giữ nguyên — <a href="${escapeHtml(loginUrl)}" class="font-bold underline">Đăng nhập lại</a>.`, 'error', true);
+                    } else {
+                        setCheckoutFeedback(errMsg, 'error');
+                    }
                     focusScanner();
                     return;
                 }
@@ -895,6 +957,7 @@
 
                 const checkoutResp = await fetch(checkoutUrl, {
                     method: 'POST',
+                    credentials: 'same-origin',
                     headers: {
                         'Content-Type': 'application/json',
                         'Accept': 'application/json',
@@ -911,11 +974,17 @@
                     activePaymentSignature = null;
                     const errMsg = resolveHttpErrorMessage(checkoutResp.status, payload);
                     setStatus(errMsg, 'error');
-                    setCheckoutFeedback(errMsg, 'error');
+                    if (checkoutResp.status === 401) {
+                        saveDraftCart();
+                        setCheckoutFeedback(`${escapeHtml(errMsg)} Giỏ hàng đã được giữ nguyên — <a href="${escapeHtml(loginUrl)}" class="font-bold underline">Đăng nhập lại</a>.`, 'error', true);
+                    } else {
+                        setCheckoutFeedback(errMsg, 'error');
+                    }
                     return false;
                 }
 
                 cart.clear();
+                clearDraftCart();
                 closeQrZoom();
                 resetTransferQrState();
                 renderCart();
@@ -970,6 +1039,7 @@
         };
 
         const renderCart = () => {
+            saveDraftCart();
             const items = Array.from(cart.values());
             const itemsCount = items.reduce((sum, item) => sum + Number(item.cart_quantity || 1), 0);
             const subtotal = items.reduce((sum, item) => sum + (Number(item.sale_price || 0) * Number(item.cart_quantity || 1)), 0);
@@ -1348,6 +1418,7 @@
             }
         });
 
+        restoreDraftCart();
         renderCart();
 
         if (!document.querySelector('input[autofocus], textarea[autofocus], select[autofocus], [autofocus]')) {
